@@ -14,9 +14,11 @@
 | データ生成 | numpy | サンプルデータ生成のベクトル化演算 |
 | 可視化 | Plotly | 自己完結HTMLレポート（`fig.write_html()`） |
 | 可視化（大量点） | WebGL（Plotlyの`scattergl`） | 散布図等で大量点でもインタラクティブに描画するための既定レンダラ |
+| 可視化（対話型の探索ツール） | JavaScript＋plotly.js（直接利用） | ローカルサーバーから集計結果を受け取り、ブラウザ側で描画・操作する画面 |
 | Lint/フォーマット | ruff | コーディング規約の自動チェック・整形 |
 | 型チェック | mypy | 静的型チェック |
 | テスト | pytest | ユニットテスト |
+| テスト（ブラウザ側） | `node --test`（Node は任意） | ブラウザ側 JavaScript の純粋関数のテスト。Node が無い環境では skip |
 
 ## 主要な技術選定の判断根拠
 
@@ -55,6 +57,18 @@ DuckDB-Wasmが活きるのは「事前集計をせず生データに対してブ
 条件を変えて何度も掘り下げたい」というニーズが強くなったら、
 DuckDB-Wasm+Canvasへの切り替えを検討する。
 
+**対話型の探索ツールの例外**: 上の再検討条件に当たるツール（画面を開いたまま
+条件を変えて何度も集計し直すもの）は、DuckDB-Wasm の代わりに、`127.0.0.1`
+だけで待ち受けるローカルサーバー（標準ライブラリの`http.server`）を起動し、
+Python 側の DuckDB に操作のたびに問い合わせる方式で作ってよい。
+理由: wasm 一式の配布や`file://`での CORS の問題を避けられ、既存の DuckDB
+の SQL・テストの仕組みをそのまま使えるため。範囲は単一ユーザー・ローカル実行に
+限り、次の安全対策を必須とする。
+
+- `Host`ヘッダの検査（DNS リバインディングの対策）
+- 書き込みを伴う`POST`は`Content-Type: application/json`と、起動ごとに作るトークンの照合（CSRF の対策）
+- 書き込み先の拡張子・権限の事前確認
+
 ## 開発ツールと手法
 
 - 実行: `uv run python scripts/<スクリプト名>.py [オプション]`
@@ -62,6 +76,8 @@ DuckDB-Wasm+Canvasへの切り替えを検討する。
 - Lint/フォーマット: `uv run ruff check .` / `uv run ruff format .`
 - 型チェック: `uv run mypy .`
 - テスト実行: `uv run pytest`
+- ブラウザ側 JavaScript のテスト: 純粋関数は`node --test`で確かめ、pytest から
+  呼び出す（Node は任意。無ければ JS のテストは skip）
 - Git運用: GitFlowに従う（詳細は`docs/development-guidelines.md`のGit規約）
 - ドキュメント運用: 永続的ドキュメント（`docs/`）と作業単位ドキュメント
   （`.steering/`）の使い分けは`CLAUDE.md`を参照
@@ -89,12 +105,14 @@ DuckDB-Wasm+Canvasへの切り替えを検討する。
 ## 技術的制約と要件
 
 - **実行環境**: ローカルPCでの単一ユーザー実行を前提とし、サーバーの
-  常時稼働は行わない。
+  常時稼働は行わない。対話型の探索ツールは、実行中だけ`127.0.0.1`の
+  ローカルサーバーを起動する（終了時に止める）。
 - **Pythonバージョン**: `.python-version`（現在`3.10`）、
   `pyproject.toml`の`requires-python = ">=3.10"`に準拠する。
 - **ブラウザ**: 可視化レポートは`file://`で直接開けるモダンブラウザ
   （Chrome/Edge/Firefox等）を前提とし、WebGL（`scattergl`）が有効で
-  あることを前提とする。
+  あることを前提とする。対話型の探索ツールの画面は、ローカルサーバーの
+  URL（`http://127.0.0.1:<port>/`）で開く。
 - **パッケージング**: `src/analyse_tool/__init__.py`が存在しない間は
   `pyproject.toml`の`[tool.uv] package = false`により、自身を
   ビルド対象パッケージとして扱わない。`src/`を本採用したらこの設定を
@@ -124,3 +142,5 @@ DuckDB-Wasm+Canvasへの切り替えを検討する。
   数万点程度を超える場合は間引き・ビニング集計を検討する。
 - 複数グラフを1つのHTMLにまとめる際は`include_plotlyjs="cdn"`を使い、
   plotly.js本体を毎回埋め込まない。
+  ローカルサーバーを持つツールは、`plotly`パッケージに同梱の plotly.js を
+  サーバーから配信してよい（ネットワークにつながらない環境でも動かすため）。

@@ -36,6 +36,9 @@ flowchart LR
 
 - 将来`dbt`を導入した場合も、dbtはDuckDB上のSQL変換層として組み込む想定で、
   外部公開するAPI・サーバーは持たない（システム構成自体は変わらない）。
+- 例外として、レポートを開いたまま条件を変えて掘り下げる**対話型の探索ツール**は、起動中だけ
+  `127.0.0.1` で待ち受けるローカル HTTP サーバーを持つ。起動時に DuckDB へデータを読み込み、画面の操作ごとに
+  集計した小さい結果だけをブラウザへ返す（外部公開しない。単一利用者のローカル実行のまま）。
 
 ## データモデル定義（ER図含む）
 
@@ -132,12 +135,13 @@ erDiagram
 | `common/profile.py` | `DatasetProfile`/`ColumnProfile`の定義、保存・読込、`profile_from_parquet()` | 実装済み |
 | `common/report.py` | グラフ＋クリック連動明細表をまとめた自己完結HTMLの組み立て | 実装済み（1段ドリルダウンのみ） |
 | `common/output_index.py` | `output/<プロジェクト名>/index.html`への実行結果の登録・追記（`register_output()`）。各ツールの`io.py`がレポート書き出し後に呼び出す | 未実装（設計合意済み） |
-| `common/charts/bar.py` | 積み上げ棒グラフ | 実装済み |
+| `common/charts/bar.py` | 棒グラフ（既定は積み上げ、横並びも指定可） | 実装済み |
+| `common/charts/line.py` | 折れ線グラフ（線＋点、`go.Scatter`。`add_line_traces()`/`line()`、欠損は補完せず途切れさせる） | 実装済み |
 | `common/charts/box.py` | 箱ひげ図（EDAでの分布・外れ値確認） | 未実装（設計合意済み） |
 | `common/charts/histogram.py` | ヒストグラム（EDAでの分布形状確認、`color`で重ね描き） | 未実装（設計合意済み） |
-| `common/charts/pie.py` | 円グラフ（構成比） | 未実装（設計合意済み） |
+| `common/charts/pie.py` | 円グラフ（構成比） | 実装済み |
 | `common/charts/scatter.py` | 散布図（`scattergl`固定、WebGL） | 未実装（設計合意済み） |
-| `common/charts/pareto.py` | パレート図（棒+累積構成比の二軸、独立モジュール） | 未実装（設計合意済み） |
+| `common/charts/pareto.py` | パレート図（棒と累積線、右軸は0〜100%） | 実装済み |
 | `common/charts/timeline.py` | ガントチャート（期間の横棒） | 未実装（設計合意済み） |
 
 ### `common/report.py`のドリルダウン設計方針
@@ -155,12 +159,14 @@ erDiagram
   データに対してブラウザ側JSで行う（Pythonでの再集計はクリック時には
   発生しないため）。単純な件数集計に限定し、JS側の複雑化を避ける。
 
-### ツールごとの実装（`docs/reference/`に参考実装あり）
+### ツールごとの実装
+
 
 | ツール | 構成 | 備考 |
 | --- | --- | --- |
 | `generate_sample_data` | `cli.py`/`io.py`/`generate.py`（4ステップ構成の例外） | プロファイルJSON→Parquetを`CHUNK_ROWS`単位で生成。`references`対応時は、依存関係のあるプロファイル群をまとめて受け取り参照先→参照元の順で生成する形への拡張が必要（未実装、上記「データモデル定義」参照） |
 | `customer_pref_summary` | `cli.py`/`io.py`/`prepare.py`/`process.py`/`analyze.py`/`visualize.py` | pref×segment集計＋クリック連動明細のリファレンス実装 |
+
 
 ## ユースケース図、画面遷移図、ワイヤフレーム
 
@@ -176,8 +182,22 @@ flowchart TD
     F --> D
 ```
 
+対話型の探索ツール（ローカル HTTP サーバーを持つ例外）は、次の流れで操作する。
+
+```mermaid
+flowchart TD
+    A[ツールを起動し、表示された URL をブラウザで開く] --> B[設定ファイルどおりのグラフ群を閲覧]
+    B --> C{操作}
+    C -->|軸・データ・参照先などを変える| D[そのグラフと下流のグラフを再集計して描き直す]
+    C -->|棒をクリック・範囲をドラッグ| E[マーキングし、参照する側のグラフを絞り込む]
+    D --> C
+    E --> C
+```
+
 ## API設計（将来的にバックエンドと連携する場合）
 
-現時点ではAPI・バックエンドを持たない（対象外）。将来`dbt`を導入しても、
+外部公開する API・バックエンドは持たない（対象外）。対話型の探索ツールは、起動中だけ `127.0.0.1` で
+ローカル API（設定とスキーマの取得、グラフ1枚分の集計、画面状態の保存）を提供するが、同じツールの画面からだけ
+使う内部のものとし、Host ヘッダ・トークン・Content-Type の検査で外部のサイトからの呼び出しを防ぐ。将来`dbt`を導入しても、
 dbtはDuckDB上のSQL変換層であり、外部公開するAPIではないため、当面は
 本セクションの対象外のまま据え置く。
