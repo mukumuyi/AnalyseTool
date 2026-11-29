@@ -1,0 +1,1048 @@
+"""data_explorer の問い合わせごとの集計（`POST /api/chart`）。
+
+design.md「1回の問い合わせ」。マーキング条件の解決、正規化式・条件句の組み立て、棒・パレート図・折れ線・
+前後工程・テーブルの集計、応答の直列化を行う。SQL の識別子は起動時のスキーマ（許可リスト）にあるものだけを
+引用して埋め込み、値は全て `?` パラメータで渡す（design.md「動的 SQL の扱い」）。
+"""
+
+from __future__ import annotations
+
+import copy
+import math
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
+from decimal import Decimal, InvalidOperation
+from typing import Any
+
+import duckdb
+
+from analyse_tool.general.data_explorer import columns as col
+from analyse_tool.general.data_explorer.config import (
+    CHART_TYPES,
+    MARKABLE_TYPES,
+    chart_display_errors,
+    find_cycle,
+    with_defaults,
+)
+from analyse_tool.general.data_explorer.process import COLOR_LIMIT, Dataset
+
+LINE_CATEGORY_LIMIT = 1000
+TABLE_ROW_LIMIT = 1000
+FLOW_STEP_LIMIT = 60
+_MAX_SAFE_INT = 2**53
+
+
+class ChartError(Exception):
+    """その問い合わせだけの誤り（`{"error": …}` として返す）。"""
+
+
+# ---------------------------------------------------------------------------
+# 直列化
+# ---------------------------------------------------------------------------
+
+
+_MAX_LIMIT = 2**63 - 1  # DuckDB の LIMIT に渡せる最大値（INT64）
+
+
+def to_json_value(v: Any) -> Any:
+    """カテゴリの値など、往復させる値を JSON にできる形にする（design.md「直列化」）。"""
+    if v is None:
+        return None
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, float):
+        if math.isnan(v):
+            return None
+        if math.isinf(v):
+            return "Infinity" if v > 0 else "-Infinity"
+        return v
+    if isinstance(v, int):
+        return v if abs(v) <= _MAX_SAFE_INT else str(v)
+    if isinstance(v, Decimal):
+        return str(v)
+    if isinstance(v, datetime):
+        return v.isoformat()
+    if isinstance(v, date):
+        return v.isoformat()
+    if isinstance(v, (str,)):
+        return v
+    return str(v)
+
+
+def to_json_number(v: Any) -> Any:
+    """集計値（件数・合計・平均・差・累積）を JSON の数値にする。NaN・±Infinity は null。"""
+    if v is None:
+        return None
+    if isinstance(v, Decimal):
+        v = float(v)
+    if isinstance(v, float) and (math.isnan(v) or math.isinf(v)):
+        return None
+    if isinstance(v, int) and not isinstance(v, bool) and abs(v) > _MAX_SAFE_INT:
+        return float(v)
+    return v
+
+
+def label_of(v: Any) -> str:
+    """表示用のラベル。NULL は `(NULL)`、日時は `YYYY-MM-DD HH:MM:SS`。"""
+    if v is None:
+        return "(NULL)"
+    if isinstance(v, float):
+        if math.isnan(v):
+            return "(NULL)"
+        if math.isinf(v):
+            return "Infinity" if v > 0 else "-Infinity"
+    if isinstance(v, datetime):
+        return v.strftime("%Y-%m-%d %H:%M:%S")
+    if isinstance(v, date):
+        return v.isoformat()
+    return str(v)
+
+
+def display_value(v: Any) -> Any:
+    """テーブルのセルの表示値（日時は `YYYY-MM-DD HH:MM:SS`、NULL・NaN は null）。"""
+    if v is None:
+        return None
+    if isinstance(v, float) and math.isnan(v):
+        return None
+    if isinstance(v, (datetime, date)) or (isinstance(v, float) and math.isinf(v)):
+        return label_of(v)
+    if isinstance(v, Decimal):
+        return float(v)
+    if isinstance(v, int) and not isinstance(v, bool) and abs(v) > _MAX_SAFE_INT:
+        return str(v)
+    if isinstance(v, (str, int, float, bool)):
+        return v
+    return str(v)
+
+
+def _table_cell_text(value: Any) -> str:
+    """日時・浮動小数・DECIMAL を、画面の String(display_value) と同じ表記にする。"""
+    visible = display_value(value)
+    if visible is None:
+        return ""
+    if not isinstance(visible, float):
+        return str(visible)
+    if visible == 0:
+        return "0"
+    # JS と Python は同じ最短の有効桁を使うが、指数表記へ切り替える範囲が違う。
+    number = repr(visible)
+    if 1e-6 <= abs(visible) < 1e21:
+        return format(Decimal(number), "f").removesuffix(".0")
+    mantissa, exponent = number.split("e")
+    return f"{mantissa}e{int(exponent):+d}"
+
+
+def sort_key(v: Any, type_name: str) -> tuple[Any, ...]:
+    """名前の昇順の比較キー（文字列は NULL を `(NULL)` としてバイト順、数値・日時は値の順で NULL は末尾）。"""
+    if col.is_text(type_name):
+        return (label_of(v).encode("utf-8"),)
+    if v is None or (isinstance(v, float) and math.isnan(v)):
+        return (1, 0)
+    return (0, v)
+
+
+def _match_key(v: Any, type_name: str) -> tuple[bool, Any]:
+    """設定ファイルの値（系列の順）とデータの値を、列の型に合わせて同一視するキー。
+
+    数値の列は数として比べ（JSON の `2` とデータの `2.0` を同じとみなす）、それ以外は正規化後の文字列で比べる
+    （bool の `true` とデータの `'true'` を同じとみなす）。
+    """
+    jv = to_json_value(v)
+    if jv is None:
+        return (True, "")
+    if col.is_numeric(type_name) and not isinstance(jv, bool):
+        try:
+            return (False, Decimal(str(jv)))
+        except InvalidOperation:
+            pass
+    return (False, col.value_text(jv))
+
+
+def _vkey(v: Any) -> tuple[bool, str]:
+    """値の同一視のキー（JSON から来た値と DB から来た値を比べる）。"""
+    jv = to_json_value(v)
+    return (jv is None, "" if jv is None else str(jv))
+
+
+# ---------------------------------------------------------------------------
+# 前後工程の位置の決め方（純粋関数）
+# ---------------------------------------------------------------------------
+
+
+def place_steps(
+    base: list[Any], occurrences: list[tuple[Any, int, int]]
+) -> list[tuple[Any, int, int]]:
+    """各工程の位置を決める。基準工程は位置 0。それ以外は最多 → 0に近い → 前（負）の位置。
+
+    Args:
+        base: 基準工程の値。
+        occurrences: (工程, 位置, 回数) のリスト（位置 0 は含めない）。
+
+    Returns:
+        (工程, 位置, その位置での回数) のリスト（基準工程は回数 0）。
+    """
+    base_keys = {_vkey(b) for b in base}
+    by_step: dict[tuple[bool, str], tuple[Any, dict[int, int]]] = {}
+    for step, off, n in occurrences:
+        k = _vkey(step)
+        if k in base_keys:
+            continue
+        entry = by_step.setdefault(k, (step, {}))
+        entry[1][off] = entry[1].get(off, 0) + n
+    placed: list[tuple[Any, int, int]] = [(b, 0, 0) for b in base]
+    for step, offs in by_step.values():
+        best = min(offs.items(), key=lambda kv: (-kv[1], abs(kv[0]), kv[0]))
+        placed.append((step, best[0], best[1]))
+    return placed
+
+
+def select_steps(
+    placed: list[tuple[Any, int, int]], type_name: str, limit: int = FLOW_STEP_LIMIT
+) -> tuple[list[tuple[Any, int, int]], int]:
+    """基準工程（位置 0）は全て残し、それ以外を最大 `limit` 工程選ぶ（0に近い → 回数の多い → 名前の昇順）。
+
+    Returns:
+        (表示する工程の (工程, 位置, 回数) を位置の昇順・名前の昇順に並べたもの, 省いた工程の数)
+    """
+    base = [p for p in placed if p[1] == 0]
+    others = [p for p in placed if p[1] != 0]
+    others.sort(key=lambda p: (abs(p[1]), -p[2], sort_key(p[0], type_name)))
+    chosen = others[:limit]
+    omitted = len(others) - len(chosen)
+    shown = base + chosen
+    shown.sort(key=lambda p: (p[1], sort_key(p[0], type_name)))
+    return shown, omitted
+
+
+# ---------------------------------------------------------------------------
+# マーキング条件
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Condition:
+    src: str  # マーキングしたグラフ
+    column: str
+    kind: str  # "values" | "range"
+    values: tuple[Any, ...] = ()
+    start: str | None = None
+    end: str | None = None
+
+
+def values_condition_sql(
+    column: str, type_name: str, values: list[Any], alias: str = ""
+) -> tuple[str, list[Any]]:
+    """カテゴリ条件の SQL（NULL を含めば `IS NULL OR …`）とパラメータ。"""
+    ref = (alias + "." if alias else "") + col.quote_ident(column)
+    expr = col.normalized_expr(ref, type_name)
+    nt = col.normalized_type(type_name)
+    non_null = [
+        col.value_text(jv)
+        for jv in (to_json_value(v) for v in values)
+        if jv is not None
+    ]
+    has_null = any(to_json_value(v) is None for v in values)
+    parts: list[str] = []
+    params: list[Any] = []
+    if non_null:
+        parts.append(f"list_contains(CAST(CAST(? AS VARCHAR[]) AS {nt}[]), {expr})")
+        params.append(non_null)
+    if has_null:
+        parts.append(f"{expr} IS NULL")
+    if not parts:
+        return "FALSE", []
+    return "(" + " OR ".join(parts) + ")", params
+
+
+def range_condition_sql(column: str) -> str:
+    q = col.quote_ident(column)
+    return f"({q} >= CAST(? AS DATE) AND {q} < CAST(? AS DATE) + INTERVAL 1 DAY)"
+
+
+class Analyzer:
+    """問い合わせを受けて集計する。DuckDB の接続は問い合わせごとに `cursor()` で分ける。"""
+
+    def __init__(
+        self,
+        con: duckdb.DuckDBPyConnection,
+        datasets: dict[str, Dataset],
+        series_order: dict[str, list[Any]],
+    ) -> None:
+        con.create_function(
+            "explorer_cell_text",
+            _table_cell_text,
+            return_type="VARCHAR",
+        )
+        self.con = con
+        self.datasets = datasets
+        self.series_order = series_order
+
+    # --- 入口 ---------------------------------------------------------------
+
+    def chart(self, request: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return _Query(self, request).run()
+        except ChartError as e:
+            return {"error": str(e)}
+        except Exception as e:  # noqa: BLE001 - そのグラフだけの誤りとして返す
+            return {"error": f"集計に失敗しました: {e}"}
+
+    # --- 共通 ---------------------------------------------------------------
+
+    def series_for(self, data: str, color: str) -> list[Any]:
+        """色分け列の系列の値（`series_order` の順、残りは名前の昇順）。"""
+        d = self.datasets[data]
+        info = d.color_values.get(color, {})
+        values = list(info.get("values") or [])
+        type_name = d.types[color]
+        order = self.series_order.get(color) or []
+        ordered: list[Any] = []
+        used: set[tuple[bool, str]] = set()
+        for o in order:
+            ok = _match_key(o, type_name)
+            for v in values:
+                if _match_key(v, type_name) == ok and _vkey(v) not in used:
+                    ordered.append(v)
+                    used.add(_vkey(v))
+        rest = [v for v in values if _vkey(v) not in used]
+        rest.sort(key=lambda v: sort_key(v, type_name))
+        return ordered + rest
+
+
+class _Query:
+    """1回の問い合わせの処理。"""
+
+    def __init__(self, analyzer: Analyzer, request: dict[str, Any]) -> None:
+        self.a = analyzer
+        self.cur = analyzer.con.cursor()
+        if not isinstance(request, dict):
+            raise ChartError("要求の形が不正です")
+        cid = request.get("chart")
+        raw_charts = request.get("charts")
+        if (
+            not isinstance(cid, str)
+            or not isinstance(raw_charts, dict)
+            or cid not in raw_charts
+        ):
+            raise ChartError(f"グラフ {cid} の設定がありません")
+        self.cid: str = cid
+        self.charts: dict[str, dict[str, Any]] = {}
+        for cid, c in raw_charts.items():
+            if not isinstance(c, dict):
+                raise ChartError(f"グラフ {cid} の設定の形が不正です")
+            data = c.get("data")
+            cols = (
+                [n for n, t in analyzer.datasets[data].columns if col.is_allowed(t)]
+                if data in analyzer.datasets
+                else []
+            )
+            self.charts[cid] = with_defaults(c, cols)
+        marks = request.get("marks") or {}
+        self.marks: dict[str, Any] = marks if isinstance(marks, dict) else {}
+        self._err_memo: dict[str, str | None] = {}
+
+    # --- 設定の参照 ---------------------------------------------------------
+
+    def dataset(self, cid: str) -> Dataset:
+        data = self.charts[cid].get("data")
+        if data not in self.a.datasets:
+            raise ChartError(f"グラフ {cid}: データ {data} が見つかりません")
+        return self.a.datasets[data]
+
+    def column_type(self, cid: str, column: Any, key: str) -> str:
+        d = self.dataset(cid)
+        t = d.types.get(column) if isinstance(column, str) else None
+        if t is None:
+            raise ChartError(
+                f"列 {column} がデータ {d.name} にありません（項目 {key}）"
+            )
+        if not col.is_allowed(t):
+            raise ChartError(f"列 {column} の型 {t} は使えません（項目 {key}）")
+        return t
+
+    def mark_kind(self, cid: str) -> str:
+        c = self.charts[cid]
+        if c.get("type") == "line":
+            data, x = c.get("data"), c.get("x")
+            d = self.a.datasets.get(data) if isinstance(data, str) else None
+            t = d.types.get(x) if d is not None and isinstance(x, str) else None
+            if t is not None and col.is_datetime(t):
+                return "range"
+        return "values"
+
+    # --- 条件の解決 ---------------------------------------------------------
+
+    def ancestors(self, cid: str) -> list[str]:
+        if find_cycle(self.charts, cid):
+            raise ChartError("マーキングの参照が循環しています")
+        out: list[str] = []
+        queue = list(self.charts[cid].get("ref") or [])
+        seen: set[str] = set()
+        while queue:
+            r = queue.pop(0)
+            if r in seen or r not in self.charts:
+                continue
+            seen.add(r)
+            out.append(r)
+            queue.extend(self.charts[r].get("ref") or [])
+        return out
+
+    def condition_of(self, aid: str) -> Condition | None:
+        c = self.charts[aid]
+        m = self.marks.get(aid)
+        if c.get("type") not in MARKABLE_TYPES or not isinstance(m, dict):
+            return None
+        x = c.get("x")
+        if not isinstance(x, str):
+            return None
+        if self.mark_kind(aid) == "range":
+            if not (isinstance(m.get("start"), str) and isinstance(m.get("end"), str)):
+                return None
+            return Condition(aid, x, "range", start=m["start"], end=m["end"])
+        vals = m.get("values")
+        if not isinstance(vals, list) or not vals:
+            return None
+        return Condition(aid, x, "values", values=tuple(vals))
+
+    def active_conditions(self, cid: str) -> list[Condition]:
+        """`cid` に当てる条件（連鎖をさかのぼった全てのマーキング。エラー中のグラフのものは除く）。"""
+        out: list[Condition] = []
+        for aid in self.ancestors(cid):
+            cond = self.condition_of(aid)
+            if cond is not None and self.chart_error(aid) is None:
+                out.append(cond)
+        return out
+
+    def applicability(self, cond: Condition, cid: str) -> str | None:
+        d = self.dataset(cid)
+        t = d.types.get(cond.column)
+        if t is None:
+            return f"参照先 {cond.src} の条件列 {cond.column} がデータ {d.name} にありません"
+        if not col.is_allowed(t):
+            return f"参照先 {cond.src} の条件列 {cond.column}（{t}）は使えません"
+        if cond.kind == "range":
+            if not col.is_datetime(t):
+                return f"参照先 {cond.src} の条件（範囲）は列 {cond.column}（{t}）に当てられません"
+            for v in (cond.start, cond.end):
+                row = self.cur.execute("SELECT TRY_CAST(? AS DATE)", [v]).fetchone()
+                if not col.is_day_text(v) or row is None or row[0] is None:
+                    return f"参照先 {cond.src} の条件（範囲）の値 {v!r} は日付として読めません"
+            return None
+        nt = col.normalized_type(t)
+        src_t = self.dataset(cond.src).types.get(cond.column, t)
+        # 上流が文字列として扱う列で、下流が文字列でない列なら、値は文字どおりに比べる
+        # （上流の '007' を下流の整数列で 7 として当てない）
+        literal = col.is_text(src_t) and not col.is_text(t)
+        for v in cond.values:
+            jv = to_json_value(v)
+            if jv is None:
+                continue
+            text = col.value_text(jv)
+            row = self.cur.execute(
+                f"SELECT TRY_CAST(? AS {nt}), CAST(TRY_CAST(? AS {nt}) AS VARCHAR)",
+                [text, text],
+            ).fetchone()
+            bad = row is None or not col.cast_is_exact(text, row[0], t)
+            if not bad and literal and row is not None and row[1] != text:
+                bad = True
+            if bad:
+                return f"参照先 {cond.src} の条件（値）は列 {cond.column}（{t}）に当てられません"
+        return None
+
+    def chart_error(self, cid: str) -> str | None:
+        if cid in self._err_memo:
+            return self._err_memo[cid]
+        self._err_memo[cid] = None  # 再帰の保険（循環は ancestors で検出済み）
+        msg: str | None = None
+        if self.charts[cid].get("data") not in self.a.datasets:
+            msg = (
+                f"グラフ {cid}: データ {self.charts[cid].get('data')} が見つかりません"
+            )
+        else:
+            for cond in self.active_conditions(cid):
+                msg = self.applicability(cond, cid)
+                if msg:
+                    break
+        self._err_memo[cid] = msg
+        return msg
+
+    def where(self, conds: list[Condition], cid: str) -> tuple[str, list[Any]]:
+        d = self.dataset(cid)
+        parts: list[str] = []
+        params: list[Any] = []
+        for cond in conds:
+            t = d.types[cond.column]
+            if cond.kind == "range":
+                parts.append(range_condition_sql(cond.column))
+                params.extend([cond.start, cond.end])
+            else:
+                sql, ps = values_condition_sql(cond.column, t, list(cond.values))
+                parts.append(sql)
+                params.extend(ps)
+        return (" AND ".join(parts) if parts else "TRUE"), params
+
+    # --- 実行 ---------------------------------------------------------------
+
+    def run(self) -> dict[str, Any]:
+        cid = self.cid
+        c = self.charts[cid]
+        ctype = c.get("type")
+        if ctype not in CHART_TYPES:
+            raise ChartError(f"グラフ {cid}: 種類 {ctype} は使えません")
+        errors = chart_display_errors(cid, c)
+        if errors:
+            raise ChartError("\n".join(errors))
+        d = self.dataset(cid)
+        # 自分の列の検査
+        if ctype != "table":
+            self.column_type(cid, c.get("x"), "x")
+        if c.get("agg", "count") in ("sum", "mean"):
+            t = self.column_type(cid, c.get("agg_column"), "agg_column")
+            if not col.is_numeric(t):
+                raise ChartError(
+                    f"列 {c.get('agg_column')}（{t}）は数値型ではありません（項目 agg_column）"
+                )
+        if ctype == "table":
+            for name in c.get("columns") or []:
+                self.column_type(cid, name, "columns")
+        # 優先順位 1: error
+        err = self.chart_error(cid)
+        if err:
+            return {"error": err}
+        kind = {
+            "bar": "category",
+            "pareto": "category",
+            "line": "line",
+            "flow": "flow",
+            "table": "table",
+        }[ctype]
+        # 優先順位 2: データが0行
+        if d.rows == 0:
+            out: dict[str, Any] = {"kind": kind, "empty": True, "notes": []}
+            if ctype == "table":
+                out.update(
+                    {"columns": list(c.get("columns") or []), "rows": [], "total": 0}
+                )
+            return out
+        if ctype in ("bar", "pareto"):
+            return self.run_category()
+        if ctype == "line":
+            return self.run_line()
+        if ctype == "flow":
+            return self.run_flow()
+        return self.run_table()
+
+    # --- 色分け・差 ---------------------------------------------------------
+
+    def color_setup(self, cid: str) -> tuple[str | None, list[Any], list[str]]:
+        """色分けに使う列（使わないなら None）・系列の値・注記。"""
+        c = self.charts[cid]
+        color = c.get("color")
+        notes: list[str] = []
+        if not color:
+            return None, [None], notes
+        self.column_type(cid, color, "color")
+        d = self.dataset(cid)
+        info = d.color_values.get(color, {})
+        if info.get("over_limit") or info.get("count", 0) > COLOR_LIMIT:
+            notes.append(
+                f"色分け {color} は値が{COLOR_LIMIT}種類を超えるため色分けできません"
+            )
+            return None, [None], notes
+        return color, self.a.series_for(d.name, color), notes
+
+    def diff_setup(
+        self, cid: str, color: str | None, series: list[Any], notes: list[str]
+    ) -> tuple[bool, bool, Any, Any]:
+        """(差を選べるか, 差を出すか, 引かれる値, 引く値)。"""
+        c = self.charts[cid]
+        if color is None or c.get("bar_mode") == "stack":
+            return False, False, None, None
+        if len(series) != 2:
+            if c.get("diff"):
+                notes.append(
+                    f"差を出せません（色分け {color} の値が {len(series)}種類）"
+                )
+            return False, False, None, None
+        order = c.get("diff_order")
+        if isinstance(order, list) and len(order) == 2:
+            ct = self.dataset(cid).types[color]
+            keys = [_match_key(v, ct) for v in series]
+            missing = [v for v in order if _match_key(v, ct) not in keys]
+            if missing:
+                if c.get("diff"):
+                    notes.append(
+                        f"差を出せません（色分け {color} の値が {len(series)}種類）"
+                    )
+                return False, False, None, None
+            m = next(v for v in series if _match_key(v, ct) == _match_key(order[0], ct))
+            s = next(v for v in series if _match_key(v, ct) == _match_key(order[1], ct))
+        else:
+            m, s = series[0], series[1]
+        return True, bool(c.get("diff")), m, s
+
+    def agg_sql(self, cid: str, alias: str = "") -> str:
+        c = self.charts[cid]
+        agg = c.get("agg", "count")
+        if agg == "count":
+            return "count(*)"
+        t = self.dataset(cid).types[c["agg_column"]]
+        ref = (alias + "." if alias else "") + col.quote_ident(c["agg_column"])
+        expr = col.normalized_expr(ref, t)
+        return f"sum({expr})" if agg == "sum" else f"avg({expr})"
+
+    def series_json(self, series: list[Any], color: str | None) -> list[dict[str, Any]]:
+        if color is None:
+            return [{"value": None, "label": "件数"}]
+        return [{"value": to_json_value(v), "label": label_of(v)} for v in series]
+
+    def values_by_series(
+        self, vals: list[dict[str, Any]], series: list[Any], color: str | None
+    ) -> list[Any]:
+        agg = self.charts[self.cid].get("agg", "count")
+        missing = None if agg == "mean" else 0
+        if color is None:
+            v = vals[0]["v"] if vals else missing
+            return [to_json_number(v if v is not None else missing)]
+        got = {_vkey(item["c"]): item["v"] for item in vals}
+        out = []
+        for s in series:
+            v = got.get(_vkey(s))
+            out.append(to_json_number(v if v is not None else missing))
+        return out
+
+    # --- 棒・パレート図 -----------------------------------------------------
+
+    def run_category(self) -> dict[str, Any]:
+        cid = self.cid
+        c = self.charts[cid]
+        d = self.dataset(cid)
+        x = c["x"]
+        xt = d.types[x]
+        X = col.normalized_expr(col.quote_ident(x), xt)
+        color, series, notes = self.color_setup(cid)
+        selectable, diff_on, m, s = self.diff_setup(cid, color, series, notes)
+        diff_on = diff_on and selectable
+        if color is not None:
+            ct = d.types[color]
+            C = col.normalized_expr(col.quote_ident(color), ct)
+            cnt = col.normalized_type(ct)
+        else:
+            C, cnt = "NULL", "VARCHAR"
+        agg = c.get("agg", "count")
+        conds = self.active_conditions(cid)
+        wsql, wparams = self.where(conds, cid)
+        is_pareto = c["type"] == "pareto"
+        if diff_on:
+            if agg == "mean":
+                dexpr = "(va - vb)"
+            else:
+                dexpr = "(COALESCE(va, 0) - COALESCE(vb, 0))"
+        else:
+            dexpr = "CAST(NULL AS DOUBLE)"
+        if is_pareto:
+            key = "COALESCE(abs(d), 0)" if diff_on else "abs(COALESCE(tot, 0))"
+            order = f"key DESC, {col.name_order_sql('x', xt)}"
+        else:
+            sort = c.get("sort", "value")
+            if sort == "absdiff" and diff_on:
+                key = "COALESCE(abs(d), 0)"
+                order = f"key DESC, {col.name_order_sql('x', xt)}"
+            elif sort == "name":
+                key = "0"
+                order = col.name_order_sql("x", xt)
+            else:
+                key = "COALESCE(tot, 0)"
+                order = f"key DESC, {col.name_order_sql('x', xt)}"
+        filters = (
+            f", max(v) FILTER (WHERE c IS NOT DISTINCT FROM CAST(? AS {cnt})) AS va,"
+            f" max(v) FILTER (WHERE c IS NOT DISTINCT FROM CAST(? AS {cnt})) AS vb"
+            if diff_on
+            else ", NULL AS va, NULL AS vb"
+        )
+        # 値の種類が多い横軸（日時など）でも速いよう、全カテゴリの系列の値のリストは作らない。
+        # 並び順キーで上位N件を先に決め、そのN件だけ系列ごとの値を集める（集計の途中結果は MATERIALIZED で1回だけ作る）。
+        sql = f"""
+            WITH g AS MATERIALIZED (
+                SELECT {X} AS x, {C} AS c, {self.agg_sql(cid)} AS v
+                FROM {d.table} WHERE {wsql} GROUP BY 1, 2
+            ),
+            cat AS (SELECT x, sum(v) AS tot {filters} FROM g GROUP BY x),
+            k AS (SELECT x, {dexpr} AS d, tot FROM cat),
+            k2 AS MATERIALIZED (SELECT x, d, {key} AS key FROM k),
+            top AS (SELECT x, d, key FROM k2 ORDER BY {order} LIMIT ?),
+            stats AS (SELECT count(*) AS ncat, sum(key) AS keysum FROM k2),
+            joined AS (
+                SELECT top.x AS x, top.d AS d, top.key AS key, stats.ncat AS ncat,
+                       stats.keysum AS keysum, list(struct_pack(c := g.c, v := g.v)) AS vals
+                FROM top CROSS JOIN stats JOIN g ON g.x IS NOT DISTINCT FROM top.x
+                GROUP BY ALL
+            )
+            SELECT x, vals, d, ncat, keysum, key FROM joined ORDER BY {order}
+        """
+        params: list[Any] = list(wparams)
+        if diff_on:
+            params += [_param(m), _param(s)]
+        # 設定ファイルの top_n は上限を設けていないので、LIMIT に渡せる INT64 の範囲に収める
+        params.append(min(int(c.get("top_n", 30)), _MAX_LIMIT))
+        rows = self.cur.execute(sql, params).fetchall()
+        base: dict[str, Any] = {
+            "kind": "category",
+            "series": self.series_json(series, color),
+            "diff_available": selectable,
+            "diff_message": None,
+            "notes": notes,
+        }
+        if is_pareto and diff_on:
+            base["diff_order"] = [to_json_value(m), to_json_value(s)]
+        if not rows:
+            base.update(
+                {"empty": True, "categories": [], "cumulative": None, "others": 0}
+            )
+            return base
+        ncat = int(rows[0][3])
+        keysum = rows[0][4]
+        cats = []
+        cumulative: list[float] | None = [] if is_pareto else None
+        running = 0.0
+        for xv, vals, dv, _n, _ks, keyv in rows:
+            cats.append(
+                {
+                    "value": to_json_value(xv),
+                    "label": label_of(xv),
+                    "values": self.values_by_series(vals, series, color),
+                    "diff": to_json_number(dv) if diff_on else None,
+                }
+            )
+            if cumulative is not None:
+                running += float(keyv or 0)
+                cumulative.append(running / float(keysum) * 100 if keysum else 0.0)
+        if is_pareto and keysum and not math.isfinite(float(keysum)):
+            # 合計に ±Infinity が混ざると累積が NaN になる。線を描かず理由を出す
+            notes.append("無限大の値を含むため累積構成比を出せません")
+            cumulative = None
+        elif is_pareto and not keysum:
+            cumulative = None
+        base.update(
+            {
+                "empty": False,
+                "categories": cats,
+                "cumulative": cumulative,
+                "others": max(ncat - int(c.get("top_n", 30)), 0),
+            }
+        )
+        return base
+
+    # --- 折れ線 ---------------------------------------------------------------
+
+    def run_line(self) -> dict[str, Any]:
+        cid = self.cid
+        c = self.charts[cid]
+        d = self.dataset(cid)
+        x = c["x"]
+        xt = d.types[x]
+        q = col.quote_ident(x)
+        color, series, notes = self.color_setup(cid)
+        if color is not None:
+            C = col.normalized_expr(col.quote_ident(color), d.types[color])
+        else:
+            C = "NULL"
+        conds = self.active_conditions(cid)
+        wsql, wparams = self.where(conds, cid)
+        agg = c.get("agg", "count")
+        missing = None if agg == "mean" else 0
+        X = col.normalized_expr(q, xt)
+        excluded_row = self.cur.execute(
+            f"SELECT count(*) FROM {d.table} WHERE ({wsql}) AND {X} IS NULL", wparams
+        ).fetchone()
+        excluded = int(excluded_row[0]) if excluded_row else 0
+        if excluded:
+            notes.append(f"横軸が空の {excluded}行を除外")
+        out: dict[str, Any] = {
+            "kind": "line",
+            "series": self.series_json(series, color),
+            "excluded_null": excluded,
+            "notes": notes,
+        }
+        if col.is_datetime(xt):
+            rng = self.cur.execute(
+                f"SELECT min(CAST({q} AS DATE)), max(CAST({q} AS DATE)) FROM {d.table}"
+            ).fetchone()
+            if rng is None or rng[0] is None:
+                out.update({"empty": True, "x": []})
+                for s in out["series"]:
+                    s["y"] = []
+                return out
+            lo, hi = rng[0], rng[1]
+            days = [lo + timedelta(days=i) for i in range((hi - lo).days + 1)]
+            rows = self.cur.execute(
+                f"""
+                SELECT CAST({q} AS DATE) AS day, {C} AS c, {self.agg_sql(cid)} AS v
+                FROM {d.table} WHERE ({wsql}) AND {q} IS NOT NULL GROUP BY 1, 2
+                """,
+                wparams,
+            ).fetchall()
+            got: dict[tuple[date, tuple[bool, str]], Any] = {}
+            for day, cv, v in rows:
+                got[(day, _vkey(cv))] = v
+            out["x"] = [dd.isoformat() for dd in days]
+            for sj, sv in zip(out["series"], series):
+                key = _vkey(sv) if color is not None else _vkey(None)
+                sj["y"] = [to_json_number(got.get((dd, key), missing)) for dd in days]
+            out["empty"] = False
+            return out
+        # 日時でない横軸: 名前の昇順で先頭 1,000 カテゴリ
+        rows = self.cur.execute(
+            f"""
+            WITH g AS (
+                SELECT {X} AS x, {C} AS c, {self.agg_sql(cid)} AS v
+                FROM {d.table} WHERE ({wsql}) AND {X} IS NOT NULL GROUP BY 1, 2
+            ),
+            cats AS (SELECT x, list(struct_pack(c := c, v := v)) AS vals FROM g GROUP BY x),
+            r AS (SELECT *, count(*) OVER () AS ncat,
+                         row_number() OVER (ORDER BY {col.name_order_sql("x", xt)}) AS rn FROM cats)
+            SELECT x, vals, ncat FROM r WHERE rn <= ? ORDER BY rn
+            """,
+            [*wparams, LINE_CATEGORY_LIMIT],
+        ).fetchall()
+        if not rows:
+            out.update({"empty": True, "x": []})
+            for s in out["series"]:
+                s["y"] = []
+            return out
+        ncat = int(rows[0][2])
+        if ncat > LINE_CATEGORY_LIMIT:
+            notes.append(f"先頭{LINE_CATEGORY_LIMIT:,}カテゴリまで表示（全 {ncat}）")
+        out["x"] = [to_json_value(r[0]) for r in rows]
+        per_cat = [self.values_by_series(r[1], series, color) for r in rows]
+        for i, sj in enumerate(out["series"]):
+            sj["y"] = [vals[i] for vals in per_cat]
+        out["empty"] = False
+        return out
+
+    # --- 前後工程 -------------------------------------------------------------
+
+    def to_db_values(self, values: list[Any], type_name: str) -> list[Any]:
+        """条件の値を、列の正規化後の型の Python の値にする（CAST できない値は除く。NULL は残す）。"""
+        nt = col.normalized_type(type_name)
+        out: list[Any] = []
+        seen: set[tuple[bool, str]] = set()
+        for v in values:
+            jv = to_json_value(v)
+            if jv is None:
+                dv = None
+            else:
+                row = self.cur.execute(
+                    f"SELECT TRY_CAST(? AS {nt})", [col.value_text(jv)]
+                ).fetchone()
+                if row is None or row[0] is None:
+                    continue
+                dv = row[0]
+            if _vkey(dv) not in seen:
+                seen.add(_vkey(dv))
+                out.append(dv)
+        return out
+
+    def run_flow(self) -> dict[str, Any]:
+        cid = self.cid
+        c = self.charts[cid]
+        d = self.dataset(cid)
+        x = c["x"]
+        xt = d.types[x]
+        base_vals: list[Any] = []
+        seen: set[tuple[bool, str]] = set()
+        for r in c.get("ref") or []:
+            rc = self.charts.get(r)
+            if rc is None or rc.get("x") != x or self.chart_error(r) is not None:
+                continue
+            cond = self.condition_of(r)
+            if cond is None or cond.kind != "values":
+                continue
+            for v in cond.values:
+                if _vkey(v) not in seen:
+                    seen.add(_vkey(v))
+                    base_vals.append(v)
+        # ブラウザから来た値は JSON を通って型が変わる（DOUBLE の 10.0 が 10 になる）ので、
+        # DB から来る工程の値と突き合わせる前に、列の正規化後の型へ戻す
+        base_vals = self.to_db_values(base_vals, xt)
+        if not base_vals:
+            return {
+                "kind": "flow",
+                "message": f"参照先で {x} を選んでください",
+                "notes": [],
+            }
+        if not d.has_steps:
+            return {
+                "kind": "flow",
+                "message": "前後工程には、データのロットの列と作業順の列の設定が必要です",
+                "notes": [],
+            }
+        color, series, notes = self.color_setup(cid)
+        selectable, diff_on, m, s = self.diff_setup(cid, color, series, notes)
+        diff_on = diff_on and selectable
+        conds = self.active_conditions(cid)
+        wsql, wparams = self.where(conds, cid)
+        bsql, bparams = values_condition_sql(x, xt, base_vals)
+        steps = int(c.get("steps", 5))
+        H = col.normalized_expr("h." + col.quote_ident(x), xt)
+        occ = self.cur.execute(
+            f"""
+            WITH base AS (
+                SELECT __lot, __pos FROM {d.table}
+                WHERE ({wsql}) AND {bsql} AND __pos IS NOT NULL
+            ),
+            offs AS (SELECT unnest(range(-?, ? + 1)) AS o),
+            nb AS (
+                SELECT offs.o AS o, {H} AS step
+                FROM base CROSS JOIN offs
+                JOIN {d.table} h ON h.__lot = base.__lot AND h.__pos = base.__pos + offs.o
+                WHERE offs.o <> 0
+            )
+            SELECT step, o, count(*) FROM nb GROUP BY 1, 2
+            """,
+            [*wparams, *bparams, steps, steps],
+        ).fetchall()
+        nbase_row = self.cur.execute(
+            f"SELECT count(*) FROM {d.table} WHERE ({wsql}) AND {bsql} AND __pos IS NOT NULL",
+            [*wparams, *bparams],
+        ).fetchone()
+        nbase = int(nbase_row[0]) if nbase_row else 0
+        untr_row = self.cur.execute(
+            f"SELECT count(*) FROM {d.table} WHERE ({wsql}) AND {bsql} AND __pos IS NULL",
+            [*wparams, *bparams],
+        ).fetchone()
+        untraceable = int(untr_row[0]) if untr_row else 0
+        if untraceable:
+            notes.append(f"前後をたどれない {untraceable}行")
+        out: dict[str, Any] = {
+            "kind": "flow",
+            "series": self.series_json(series, color),
+            "diff_available": selectable,
+            "diff_message": None,
+            "untraceable": untraceable,
+            "notes": notes,
+        }
+        if nbase == 0 and untraceable == 0:
+            # 基準工程の行が1行も無いときだけ空にする（たどれない行だけでも、基準工程の件数は数える）
+            out.update({"empty": True, "categories": [], "omitted_steps": 0})
+            return out
+        placed = place_steps(base_vals, [(r[0], int(r[1]), int(r[2])) for r in occ])
+        shown, omitted = select_steps(placed, xt)
+        if omitted:
+            notes.append(f"他 {omitted}工程を省略")
+        # 値: 表示する工程の全件を、範囲条件だけで絞って数える
+        range_conds = [cd for cd in conds if cd.kind == "range"]
+        rsql, rparams = self.where(range_conds, cid)
+        ssql, sparams = values_condition_sql(x, xt, [p[0] for p in shown])
+        X = col.normalized_expr(col.quote_ident(x), xt)
+        if color is not None:
+            C = col.normalized_expr(col.quote_ident(color), d.types[color])
+        else:
+            C = "NULL"
+        rows = self.cur.execute(
+            f"""
+            SELECT __x, list(struct_pack(c := __c, v := __v)) FROM (
+                SELECT {X} AS __x, {C} AS __c, {self.agg_sql(cid)} AS __v
+                FROM {d.table} WHERE ({rsql}) AND {ssql} GROUP BY 1, 2
+            ) GROUP BY 1
+            """,
+            [*rparams, *sparams],
+        ).fetchall()
+        vals_by_step = {_vkey(r[0]): r[1] for r in rows}
+        agg = c.get("agg", "count")
+        cats = []
+        for step, off, _n in shown:
+            vals = self.values_by_series(
+                vals_by_step.get(_vkey(step), []), series, color
+            )
+            diff = None
+            if diff_on:
+                vm = vals[series.index(m)] if m in series else None
+                vs = vals[series.index(s)] if s in series else None
+                if agg == "mean":
+                    diff = None if vm is None or vs is None else vm - vs
+                else:
+                    diff = (vm or 0) - (vs or 0)
+            cats.append(
+                {
+                    "value": to_json_value(step),
+                    "label": label_of(step),
+                    "offset": off,
+                    "values": vals,
+                    "diff": to_json_number(diff),
+                }
+            )
+        out.update({"empty": False, "categories": cats, "omitted_steps": omitted})
+        return out
+
+    # --- テーブル -------------------------------------------------------------
+
+    def run_table(self) -> dict[str, Any]:
+        cid = self.cid
+        c = self.charts[cid]
+        d = self.dataset(cid)
+        columns = list(c.get("columns") or [])
+        conds = self.active_conditions(cid)
+        wsql, wparams = self.where(conds, cid)
+        for name, text in c["table_filters"].items():
+            if not text:
+                continue
+            ref = col.quote_ident(name)
+            t = d.types[name]
+            if col.is_datetime(t) or col.is_float(t) or col.is_decimal(t):
+                expr = f"explorer_cell_text({ref})"
+            else:
+                expr = f"CAST({ref} AS VARCHAR)"
+            wsql += f" AND contains({expr}, ?)"
+            wparams.append(text)
+
+        qcols = ", ".join(col.quote_ident(n) for n in columns)
+        order = ", ".join(f"{col.quote_ident(n)} NULLS LAST" for n in columns)
+        sort = c["table_sort"]
+        if sort is not None:
+            name = sort["column"]
+            ref = col.quote_ident(name)
+            t = d.types[name]
+            if col.is_float(t):
+                ref = col.normalized_expr(ref, t)  # NaN は画面上の欠損値
+            elif col.is_enum(t):
+                ref = f"CAST({ref} AS VARCHAR)"
+            direction = "DESC" if sort["direction"] == "desc" else "ASC"
+            order = f"{ref} {direction} NULLS LAST, {order}"
+        total_row = self.cur.execute(
+            f"SELECT count(*) FROM {d.table} WHERE {wsql}", wparams
+        ).fetchone()
+        total = int(total_row[0]) if total_row else 0
+        rows = self.cur.execute(
+            f"SELECT {qcols} FROM {d.table} WHERE {wsql} ORDER BY {order} LIMIT ?",
+            [*wparams, TABLE_ROW_LIMIT],
+        ).fetchall()
+        return {
+            "kind": "table",
+            "columns": columns,
+            "rows": [[display_value(v) for v in row] for row in rows],
+            "total": total,
+            "empty": total == 0,
+            "notes": [],
+        }
+
+
+def _param(v: Any) -> Any:
+    jv = to_json_value(v)
+    return None if jv is None else str(jv)
+
+
+def meta_color_values(datasets: dict[str, Dataset]) -> dict[str, dict[str, Any]]:
+    """`/api/meta` の `color_values`（`データ.列` → 種類数と20種類以下の値の一覧）。"""
+    out: dict[str, dict[str, Any]] = {}
+    for d in datasets.values():
+        for cname, info in d.color_values.items():
+            entry: dict[str, Any] = {"count": info["count"]}
+            if "values" in info:
+                t = d.types[cname]
+                vals = sorted(info["values"], key=lambda v: sort_key(v, t))
+                entry["values"] = [to_json_value(v) for v in vals]
+            else:
+                entry["over_limit"] = True
+            out[f"{d.name}.{cname}"] = copy.deepcopy(entry)
+    return out

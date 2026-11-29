@@ -167,6 +167,11 @@ erDiagram
 | `generate_sample_data` | `cli.py`/`io.py`/`generate.py`（4ステップ構成の例外） | プロファイルJSON→Parquetを`CHUNK_ROWS`単位で生成。`references`対応時は、依存関係のあるプロファイル群をまとめて受け取り参照先→参照元の順で生成する形への拡張が必要（未実装、上記「データモデル定義」参照） |
 | `customer_pref_summary` | `cli.py`/`io.py`/`prepare.py`/`process.py`/`analyze.py`/`visualize.py` | pref×segment集計＋クリック連動明細のリファレンス実装 |
 
+本採用済みのツール（`src/analyse_tool/<プロジェクト名>/<ツール名>/`）:
+
+| ツール | 構成 | 備考 |
+| --- | --- | --- |
+| `general/data_explorer` | `cli.py`/`io.py`/`config.py`/`columns.py`/`process.py`/`analyze.py`/`server.py`/`visualize.py`/`static/`/`sample.py`（4ステップ構成の例外。前準備の `prepare.py` は作らない。`sample.py` は一般版サンプルの生成） | 設定ファイル駆動の探索画面。起動時に `process.py` でテーブルを作り、操作ごとに `analyze.py` が集計する。ローカル HTTP サーバー（`server.py`）で配信する。`--make-sample` で作り物のサンプル（設定と Parquet）を書き出せる（`docs/general/data_explorer.md`） |
 
 ## ユースケース図、画面遷移図、ワイヤフレーム
 
