@@ -102,11 +102,19 @@ def _apply_computed_and_filter(
     return True
 
 
-def _select_list(columns: list[tuple[str, str]]) -> str:
+def _select_list(
+    columns: list[tuple[str, str]], compact_datetime_columns: set[str]
+) -> str:
     parts = []
     for name, type_name in columns:
         q = col.quote_ident(name)
-        if type_name in _TIMESTAMP_VARIANTS:
+        if name in compact_datetime_columns:
+            value = f"CAST({q} AS VARCHAR)"
+            parts.append(
+                f"CASE WHEN regexp_full_match({value}, '[0-9]{{14}}') "
+                f"THEN try_strptime({value}, '%Y%m%d%H%M%S') END AS {q}"
+            )
+        elif type_name in _TIMESTAMP_VARIANTS:
             parts.append(f"CAST({q} AS TIMESTAMP) AS {q}")
         else:
             parts.append(q)
@@ -141,9 +149,26 @@ def _load_base(
                 f"データ {name}: 列名 {', '.join(bad)} は __ で始まるため使えません（ファイル {path}）"
             )
             continue
+        selected = ds.get("compact_datetime_columns", [])
+        source_types = dict(columns)
+        column_errors = []
+        for column in selected:
+            type_name = source_types.get(column)
+            if type_name is None:
+                column_errors.append(
+                    f"データ {name}: 日時変換の列 {column} がありません"
+                )
+            elif type_name != "VARCHAR" and not col.is_integer(type_name):
+                column_errors.append(
+                    f"データ {name}: 日時変換の列 {column} は文字列か整数にしてください（{type_name}）"
+                )
+        if column_errors:
+            errors.extend(column_errors)
+            continue
         raw = f"raw_{tables[name]}"
         try:
-            rows = load_parquet_table(con, raw, str(path), _select_list(columns))
+            projection = _select_list(columns, set(selected))
+            rows = load_parquet_table(con, raw, str(path), projection)
         except duckdb.Error as e:
             errors.append(f"データ {name}: ファイル {path} を読めません: {e}")
             continue
