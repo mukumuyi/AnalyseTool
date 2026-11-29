@@ -1,0 +1,96 @@
+:root {
+  color-scheme: light;
+  --surface-0: #f4f6fa;
+  --surface-1: #ffffff;
+  --border: #cbd5e1;
+  --text-primary: #2a3f5f;
+  --plot-bg: #e5ecf6;
+  --grid: #ffffff;
+  --text-secondary: #666666;
+  --accent: #257de0;
+  --warn: #b3261e;
+  --band: rgba(0, 0, 0, 0.06);
+}
+@media (prefers-color-scheme: dark) {
+  :root:where(:not([data-theme="light"])) {
+    color-scheme: dark;
+    --surface-0: #111111;
+    --surface-1: #191919;
+    --border: #3a3a3a;
+    --text-primary: #efefef;
+    --plot-bg: #202835;
+    --grid: #495465;
+    --text-secondary: #9c9c9c;
+    --accent: #338ced;
+    --warn: #ff8a80;
+    --band: rgba(255, 255, 255, 0.08);
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --surface-0: #111111;
+  --surface-1: #191919;
+  --border: #3a3a3a;
+  --text-primary: #efefef;
+  --plot-bg: #202835;
+  --grid: #495465;
+  --text-secondary: #9c9c9c;
+  --accent: #338ced;
+  --warn: #ff8a80;
+  --band: rgba(255, 255, 255, 0.08);
+}
+
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  padding: 12px 16px 32px;
+  background: var(--surface-0);
+  color: var(--text-primary);
+  font-family: system-ui, -apple-system, "Segoe UI", "Hiragino Sans", "Noto Sans JP", sans-serif;
+  font-size: 13px;
+}
+.page-header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; margin-bottom: 10px; }
+.page-header h1 { font-size: 17px; margin: 0; }
+.page-tools { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.page-tools input[type="text"] { width: 18em; }
+.page-message { color: var(--text-secondary); }
+.row {
+  display: grid;
+  grid-template-columns: repeat(var(--cols, 1), minmax(0, 1fr));
+  gap: 10px;
+  margin-bottom: 10px;
+}
+@media (max-width: 719px) {
+  .row { grid-template-columns: minmax(0, 1fr); }
+}
+.panel {
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 8px;
+  min-width: 0;
+}
+.panel-title { display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: baseline; margin-bottom: 4px; }
+.panel-title b { font-size: 13px; }
+.panel-title .title { font-weight: 600; }
+.mark-info { color: var(--accent); font-size: 12px; }
+.settings summary { cursor: pointer; color: var(--text-secondary); font-size: 12px; }
+.settings-body { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: center; padding: 4px 0; font-size: 12px; }
+.settings-body label { display: inline-flex; gap: 4px; align-items: center; }
+.settings-body select, .settings-body input { font-size: 12px; max-width: 14em; }
+.settings-body input[type="number"] { width: 4.5em; }
+.notes { font-size: 12px; color: var(--text-secondary); min-height: 0; }
+.notes div { margin: 2px 0; }
+.notes .error { color: var(--warn); }
+/* Plotly が幅を再計算する間も古い幅の SVG をパネル内に収める。 */
+.chart-body { height: 320px; position: relative; overflow: clip; }
+.chart-body.chart-pareto { height: 400px; }
+.chart-body.chart-table { height: auto; max-height: 360px; overflow: auto; }
+.chart-message { color: var(--text-secondary); padding: 40px 8px; text-align: center; }
+.chart-error { color: var(--warn); padding: 40px 8px; text-align: center; }
+table.data { border-collapse: collapse; width: 100%; font-size: 12px; }
+table.data th, table.data td { border: 1px solid var(--border); padding: 2px 6px; text-align: left; white-space: nowrap; }
+table.data th { background: var(--plot-bg); position: sticky; top: 0; }
+.table-total { color: var(--text-secondary); font-size: 12px; margin: 2px 0 4px; }
+table.data th button { color: inherit; font: inherit; font-weight: 600; padding: 2px 0; background: none; border: 0; cursor: pointer; }
+table.data th input { display: block; width: 8em; max-width: 100%; font: inherit; margin: 2px 0; }

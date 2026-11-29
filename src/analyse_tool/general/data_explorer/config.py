@@ -1,0 +1,698 @@
+"""data_explorer の設定ファイルの読み込み・検査・書き戻し。
+
+design.md「起動時の処理」1（`load_config`）・3（`check_charts`）、「保存（P2）の書き戻し」（`merge_state`）。
+誤りは全て集めてから `ConfigError` にまとめて送出する（1件目で止めない）。
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import os
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import duckdb
+
+from analyse_tool.general.data_explorer import columns as col
+from analyse_tool.general.data_explorer.io import read_json
+
+CHART_TYPES = ("bar", "line", "pareto", "flow", "table")
+MARKABLE_TYPES = ("bar", "line", "pareto")
+SORTS = ("value", "name", "absdiff")
+AGGS = ("count", "sum", "mean")
+# 画面で扱う項目（保存で状態どおりに置き換える項目。design.md「保存（P2）の書き戻し」）
+SCREEN_KEYS = (
+    "type",
+    "data",
+    "x",
+    "color",
+    "ref",
+    "sort",
+    "top_n",
+    "diff",
+    "diff_order",
+    "steps",
+    "columns",
+    "table_filters",
+    "table_sort",
+    "agg",
+    "agg_column",
+    "x_tick_angle",
+    "bar_mode",
+)
+_DUP = "__duplicate_keys__"
+
+
+class ConfigError(Exception):
+    """起動時の誤り。`messages` に理由を全て持つ。"""
+
+    def __init__(self, messages: list[str]) -> None:
+        super().__init__("\n".join(messages))
+        self.messages = list(messages)
+
+
+@dataclass
+class ExplorerConfig:
+    """読み込んだ設定。`raw` は設定ファイルの内容（検査済み）。"""
+
+    path: Path
+    raw: dict[str, Any]
+
+    @property
+    def base_dir(self) -> Path:
+        return self.path.parent
+
+    @property
+    def datasets(self) -> dict[str, dict[str, Any]]:
+        return self.raw["datasets"]
+
+    @property
+    def charts(self) -> dict[str, dict[str, Any]]:
+        return self.raw["charts"]
+
+    @property
+    def layout(self) -> list[list[str]]:
+        return self.raw["layout"]
+
+    @property
+    def marks(self) -> dict[str, Any]:
+        return self.raw.get("marks") or {}
+
+    @property
+    def series_order(self) -> dict[str, list[Any]]:
+        return self.raw.get("series_order") or {}
+
+    def dataset_path(self, name: str) -> Path:
+        p = Path(self.datasets[name]["path"])
+        return p if p.is_absolute() else (self.base_dir / p)
+
+
+def _is_int(v: Any) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def _is_str_list(v: Any) -> bool:
+    return isinstance(v, list) and all(isinstance(x, str) for x in v)
+
+
+def _collect_duplicates(obj: Any, where: str, errors: list[str]) -> None:
+    """`read_json` が記録したキーの重複を誤りにし、記録用のキーを取り除く。"""
+    if isinstance(obj, dict):
+        dups = obj.pop(_DUP, None)
+        if dups:
+            for key in dups:
+                errors.append(f"{where} にキー {key} が重複しています")
+        for key, value in obj.items():
+            _collect_duplicates(value, f"{where}.{key}" if where else key, errors)
+    elif isinstance(obj, list):
+        for i, value in enumerate(obj):
+            _collect_duplicates(value, f"{where}[{i}]", errors)
+
+
+def _dup_message(where: str, key: str) -> str:
+    if where == "charts":
+        return f"グラフ ID {key} が重複しています（charts）"
+    if where == "datasets":
+        return f"データ名 {key} が重複しています（datasets）"
+    return f"{where} にキー {key} が重複しています"
+
+
+def load_config(path: str | Path) -> ExplorerConfig:
+    """設定ファイルを読み、構造を検査する（design.md「起動時の処理」1）。
+
+    Raises:
+        ConfigError: 読めない、または構造に誤りがある（理由を全て持つ）。
+    """
+    p = Path(path)
+    try:
+        raw = read_json(p)
+    except FileNotFoundError:
+        raise ConfigError([f"設定ファイル {p} が見つかりません"]) from None
+    except (OSError, UnicodeDecodeError) as e:
+        raise ConfigError([f"設定ファイル {p} を読めません: {e}"]) from None
+    except json.JSONDecodeError as e:
+        raise ConfigError([f"設定ファイル {p} を JSON として読めません: {e}"]) from None
+    if not isinstance(raw, dict):
+        raise ConfigError(
+            [f"設定ファイル {p} の最上位は JSON のオブジェクトにしてください"]
+        )
+
+    errors: list[str] = []
+    # キーの重複（datasets・charts の ID の重複を含む）
+    for where in ("datasets", "charts"):
+        sub = raw.get(where)
+        if isinstance(sub, dict) and sub.get(_DUP):
+            for key in sub.pop(_DUP):
+                errors.append(_dup_message(where, key))
+    _collect_duplicates(raw, "", errors)
+
+    _check_structure(raw, errors)
+    if errors:
+        raise ConfigError(errors)
+    for chart in raw["charts"].values():
+        _normalize_stacked_chart(chart)
+    return ExplorerConfig(path=p, raw=raw)
+
+
+def _check_structure(raw: dict[str, Any], errors: list[str]) -> None:
+    datasets = raw.get("datasets")
+    charts = raw.get("charts")
+    layout = raw.get("layout")
+    if not isinstance(datasets, dict) or not datasets:
+        errors.append("datasets（データの定義）が必要です")
+        datasets = {}
+    if not isinstance(charts, dict) or not charts:
+        errors.append("charts（グラフの定義）が必要です")
+        charts = {}
+    if not isinstance(layout, list):
+        errors.append("layout（配置）が必要です")
+        layout = []
+
+    _check_datasets(datasets, errors)
+    _check_charts(charts, datasets, errors)
+    _check_cycles(charts, errors)
+    _check_layout(layout, charts, errors)
+    _check_marks(raw.get("marks"), charts, errors)
+    so = raw.get("series_order")
+    if so is not None and not (
+        isinstance(so, dict) and all(isinstance(v, list) for v in so.values())
+    ):
+        errors.append("series_order は {列名: [値, …]} の形にしてください")
+
+
+def _check_datasets(datasets: dict[str, Any], errors: list[str]) -> None:
+    for name, ds in datasets.items():
+        if name.startswith("__"):
+            errors.append(f"データ名 {name} は __ で始めてはいけません")
+        if not isinstance(ds, dict):
+            errors.append(f"データ {name}: 定義はオブジェクトにしてください")
+            continue
+        union = ds.get("union")
+        if union is not None:
+            if not isinstance(union, dict) or not union:
+                errors.append(
+                    f"データ {name}: union は {{データ名: 由来の値}} の形にしてください"
+                )
+            else:
+                for src, label in union.items():
+                    target = datasets.get(src)
+                    if target is None:
+                        errors.append(
+                            f"データ {name}: 結合元のデータ {src} が見つかりません"
+                        )
+                    elif isinstance(target, dict) and target.get("union") is not None:
+                        errors.append(
+                            f"データ {name}: 結合元 {src} は結合データにできません"
+                        )
+                    if not isinstance(label, str):
+                        errors.append(
+                            f"データ {name}: 結合元 {src} の由来の値は文字列にしてください"
+                        )
+            sc = ds.get("source_column")
+            if not isinstance(sc, str) or not sc:
+                errors.append(f"データ {name}: source_column（由来の列名）が必要です")
+            elif sc.startswith("__"):
+                errors.append(f"データ {name}: 列名 {sc} は __ で始めてはいけません")
+        elif not isinstance(ds.get("path"), str) or not ds.get("path"):
+            errors.append(f"データ {name}: path（Parquet のパス）が必要です")
+        for key in ("lot", "order"):
+            if key in ds and not (_is_str_list(ds[key]) and ds[key]):
+                errors.append(f"データ {name}: {key} は列名のリストにしてください")
+        computed = ds.get("computed", [])
+        if not isinstance(computed, list):
+            errors.append(f"データ {name}: computed はリストにしてください")
+            computed = []
+        for item in computed:
+            if not (
+                isinstance(item, dict)
+                and isinstance(item.get("name"), str)
+                and isinstance(item.get("expr"), str)
+            ):
+                errors.append(
+                    f"データ {name}: computed の各要素は {{name, expr}} にしてください"
+                )
+                continue
+            if item["name"].startswith("__"):
+                errors.append(
+                    f"データ {name}: 計算列名 {item['name']} は __ で始めてはいけません"
+                )
+        flt = ds.get("filter")
+        if flt is not None and not isinstance(flt, str):
+            errors.append(
+                f"データ {name}: filter は SQL の条件式（文字列）にしてください"
+            )
+
+
+def _bad(cid: str, key: str, value: Any, why: str) -> str:
+    return f"グラフ {cid}: 項目 {key} の値 {value!r} が不正です（{why}）"
+
+
+def _table_option_errors(
+    cid: str, chart: dict[str, Any], available: list[str] | None = None
+) -> list[str]:
+    """明細条件の型・適用先と、表示可能な列の範囲を検証する。"""
+    errors = []
+    columns = chart.get("columns", available)
+
+    def visible(name: Any) -> bool:
+        return (
+            isinstance(name, str)
+            and (columns is None or (isinstance(columns, list) and name in columns))
+            and (available is None or name in available)
+        )
+
+    for key in ("table_filters", "table_sort"):
+        if key not in chart:
+            continue
+        value = chart[key]
+        if chart.get("type") != "table":
+            errors.append(_bad(cid, key, value, "table で指定可能"))
+        elif key == "table_filters":
+            if not isinstance(value, dict) or not all(
+                visible(name) and isinstance(text, str) for name, text in value.items()
+            ):
+                errors.append(_bad(cid, key, value, "表示列名から検索文字列への辞書"))
+        elif value is not None and not (
+            isinstance(value, dict)
+            and value.keys() == {"column", "direction"}
+            and visible(value["column"])
+            and value["direction"] in ("asc", "desc")
+        ):
+            errors.append(
+                _bad(cid, key, value, "表示列 column と direction（asc・desc）")
+            )
+    return errors
+
+
+def chart_display_errors(
+    cid: str, chart: dict[str, Any], available: list[str] | None = None
+) -> list[str]:
+    """設定ファイル・画面からの要求に共通の表示項目を検査する。"""
+    errors = _table_option_errors(cid, chart, available)
+    ctype = chart.get("type")
+    if "x_tick_angle" in chart:
+        angle = chart["x_tick_angle"]
+        if ctype not in ("bar", "pareto", "line"):
+            errors.append(
+                _bad(cid, "x_tick_angle", angle, "bar・pareto・line で指定可能")
+            )
+        elif not _is_int(angle) or not -90 <= angle <= 90:
+            errors.append(_bad(cid, "x_tick_angle", angle, "−90〜90 の整数"))
+    if "bar_mode" in chart:
+        mode = chart["bar_mode"]
+        if ctype not in ("bar", "pareto"):
+            errors.append(_bad(cid, "bar_mode", mode, "bar・pareto で指定可能"))
+        elif mode not in ("group", "stack"):
+            errors.append(_bad(cid, "bar_mode", mode, "group・stack のどちらか"))
+    return errors
+
+
+def _normalize_stacked_chart(chart: dict[str, Any]) -> None:
+    if chart.get("bar_mode") == "stack":
+        chart["diff"] = False
+        if chart.get("sort") == "absdiff":
+            chart["sort"] = "value"
+
+
+def _check_charts(
+    charts: dict[str, Any], datasets: dict[str, Any], errors: list[str]
+) -> None:
+    for cid, c in charts.items():
+        if cid.startswith("__"):
+            errors.append(f"グラフ ID {cid} は __ で始めてはいけません")
+        if not isinstance(c, dict):
+            errors.append(f"グラフ {cid}: 定義はオブジェクトにしてください")
+            continue
+        ctype = c.get("type")
+        errors.extend(chart_display_errors(cid, c))
+        if ctype not in CHART_TYPES:
+            errors.append(
+                _bad(cid, "type", ctype, "bar・line・pareto・flow・table のどれか")
+            )
+        data = c.get("data")
+        if not isinstance(data, str):
+            errors.append(_bad(cid, "data", data, "データ名の文字列"))
+        elif data not in datasets:
+            errors.append(f"グラフ {cid}: 項目 data のデータ {data} が見つかりません")
+        if (
+            ctype != "table"
+            and ctype in CHART_TYPES
+            and not isinstance(c.get("x"), str)
+        ):
+            errors.append(
+                _bad(cid, "x", c.get("x"), "列名の文字列。table 以外では必須")
+            )
+        if "color" in c and c["color"] is not None and not isinstance(c["color"], str):
+            errors.append(_bad(cid, "color", c["color"], "列名の文字列または null"))
+        ref = c.get("ref", [])
+        if not _is_str_list(ref):
+            errors.append(_bad(cid, "ref", ref, "グラフ ID のリスト"))
+        else:
+            for r in ref:
+                target = charts.get(r)
+                if target is None:
+                    errors.append(
+                        f"グラフ {cid}: 項目 ref のグラフ {r} が見つかりません"
+                    )
+                elif (
+                    isinstance(target, dict)
+                    and target.get("type") not in MARKABLE_TYPES
+                ):
+                    errors.append(
+                        _bad(
+                            cid,
+                            "ref",
+                            ref,
+                            f"参照先 {r} は前後工程・テーブルにはできません",
+                        )
+                    )
+        if "sort" in c and c["sort"] not in SORTS:
+            errors.append(_bad(cid, "sort", c["sort"], "value・name・absdiff のどれか"))
+        if "top_n" in c and not (_is_int(c["top_n"]) and c["top_n"] >= 1):
+            errors.append(_bad(cid, "top_n", c["top_n"], "1以上の整数"))
+        if "steps" in c and not (_is_int(c["steps"]) and 1 <= c["steps"] <= 20):
+            errors.append(_bad(cid, "steps", c["steps"], "1〜20の整数"))
+        if "diff" in c and not isinstance(c["diff"], bool):
+            errors.append(_bad(cid, "diff", c["diff"], "true または false"))
+        if "diff_order" in c:
+            d = c["diff_order"]
+            if not (_is_str_list(d) and len(d) == 2 and d[0] != d[1]):
+                errors.append(
+                    _bad(cid, "diff_order", d, "重複の無い2要素の文字列のリスト")
+                )
+        if "columns" in c and not (_is_str_list(c["columns"]) and c["columns"]):
+            errors.append(_bad(cid, "columns", c["columns"], "1要素以上の列名のリスト"))
+        agg = c.get("agg", "count")
+        if agg not in AGGS:
+            errors.append(_bad(cid, "agg", agg, "count・sum・mean のどれか"))
+        elif agg in ("sum", "mean") and not isinstance(c.get("agg_column"), str):
+            errors.append(
+                _bad(
+                    cid,
+                    "agg_column",
+                    c.get("agg_column"),
+                    "sum・mean のときは列名が必要",
+                )
+            )
+        if "title" in c and not isinstance(c["title"], str):
+            errors.append(_bad(cid, "title", c["title"], "文字列"))
+
+
+def find_cycle(charts: dict[str, Any], start: str) -> list[str] | None:
+    """`start` から参照をたどって循環があれば、その経路（ID のリスト）を返す。"""
+
+    def refs(cid: str) -> list[str]:
+        c = charts.get(cid)
+        r = c.get("ref", []) if isinstance(c, dict) else []
+        return (
+            [x for x in r if isinstance(x, str) and x in charts]
+            if isinstance(r, list)
+            else []
+        )
+
+    stack: list[tuple[str, list[str]]] = [(start, [start])]
+    seen: set[str] = set()
+    while stack:
+        cid, path = stack.pop()
+        for r in refs(cid):
+            if r == start:
+                return path + [r]
+            if r not in seen:
+                seen.add(r)
+                stack.append((r, path + [r]))
+    return None
+
+
+def _check_cycles(charts: dict[str, Any], errors: list[str]) -> None:
+    reported: set[frozenset[str]] = set()
+    for cid in charts:
+        cyc = find_cycle(charts, cid)
+        if cyc:
+            key = frozenset(cyc)
+            if key in reported:
+                continue
+            reported.add(key)
+            errors.append(f"マーキングの参照が循環しています: {' → '.join(cyc)}")
+
+
+def _check_layout(layout: list[Any], charts: dict[str, Any], errors: list[str]) -> None:
+    seen: dict[str, int] = {}
+    for row in layout:
+        if not _is_str_list(row) or not row:
+            errors.append(f"layout の各行はグラフ ID のリストにしてください: {row!r}")
+            continue
+        for cid in row:
+            if cid not in charts:
+                errors.append(f"layout に存在しないグラフ ID {cid} があります")
+            seen[cid] = seen.get(cid, 0) + 1
+    for cid in charts:
+        n = seen.get(cid, 0)
+        if n == 0:
+            errors.append(f"グラフ {cid} が layout に載っていません")
+        elif n > 1:
+            errors.append(f"グラフ {cid} が layout に {n} 回載っています")
+
+
+def _check_marks(marks: Any, charts: dict[str, Any], errors: list[str]) -> None:
+    if marks is None:
+        return
+    if not isinstance(marks, dict):
+        errors.append("marks は {グラフID: マーキング} の形にしてください")
+        return
+    for cid, m in marks.items():
+        c = charts.get(cid)
+        if c is None:
+            errors.append(f"marks のグラフ {cid} が見つかりません")
+            continue
+        if isinstance(c, dict) and c.get("type") not in MARKABLE_TYPES:
+            errors.append(
+                f"グラフ {cid}: 項目 marks は前後工程・テーブルには書けません"
+            )
+            continue
+        if not isinstance(m, dict):
+            errors.append(f"グラフ {cid}: 項目 marks の値 {m!r} が不正です")
+            continue
+        if "values" in m:
+            if not isinstance(m["values"], list) or not m["values"]:
+                errors.append(
+                    f"グラフ {cid}: 項目 marks の values は1つ以上の値のリストにしてください"
+                )
+        elif "start" in m or "end" in m:
+            if not (isinstance(m.get("start"), str) and isinstance(m.get("end"), str)):
+                errors.append(
+                    f"グラフ {cid}: 項目 marks の範囲は start と end の両方が必要です"
+                )
+        else:
+            errors.append(
+                f"グラフ {cid}: 項目 marks の値 {m!r} が不正です（values か start・end）"
+            )
+
+
+# ---------------------------------------------------------------------------
+# 既定値の補完（B8）
+# ---------------------------------------------------------------------------
+
+
+def with_defaults(chart: dict[str, Any], all_columns: list[str]) -> dict[str, Any]:
+    """グラフの設定に、省略された項目の既定値を補う（引数は書き換えない）。"""
+    c = copy.deepcopy(chart)
+    ctype = c.get("type")
+    c.setdefault("ref", [])
+    if ctype != "table":
+        c.setdefault("color", None)
+        c.setdefault("agg", "count")
+    if ctype in ("bar", "pareto", "line"):
+        c.setdefault("x_tick_angle", 0)
+    if ctype in ("bar", "pareto"):
+        c.setdefault("bar_mode", "group")
+        c.setdefault("sort", "value")
+        c.setdefault("top_n", 30)
+        c.setdefault("diff", False)
+        _normalize_stacked_chart(c)
+    if ctype == "flow":
+        c.setdefault("steps", 5)
+        c.setdefault("diff", False)
+    if ctype == "table":
+        c.setdefault("columns", list(all_columns))
+        c.setdefault("table_filters", {})
+        c.setdefault("table_sort", None)
+    return c
+
+
+# ---------------------------------------------------------------------------
+# テーブル作成後の検査（design.md「起動時の処理」3）
+# ---------------------------------------------------------------------------
+
+
+def mark_kind(chart: dict[str, Any], schema: dict[str, list[tuple[str, str]]]) -> str:
+    """グラフのマーキングの種類（`range`: 日時の横軸の折れ線、`values`: それ以外）。"""
+    if chart.get("type") == "line":
+        types = dict(schema.get(chart.get("data", ""), []))
+        t = types.get(chart.get("x", ""))
+        if t is not None and col.is_datetime(t):
+            return "range"
+    return "values"
+
+
+def check_charts(
+    cfg: ExplorerConfig,
+    schema: dict[str, list[tuple[str, str]]],
+    con: duckdb.DuckDBPyConnection,
+) -> list[str]:
+    """各グラフの列・型・前後工程の指定・初期マーキングを検査し、誤りのリストを返す。"""
+    errors: list[str] = []
+    for cid, c in cfg.charts.items():
+        data = c["data"]
+        types = dict(schema.get(data, []))
+
+        def need(
+            column: str,
+            key: str,
+            cid: str = cid,
+            data: str = data,
+            types: dict[str, str] = types,
+        ) -> str | None:
+            t = types.get(column)
+            if t is None:
+                errors.append(
+                    f"グラフ {cid}: 列 {column} がデータ {data} にありません（項目 {key}）"
+                )
+                return None
+            if not col.is_allowed(t):
+                errors.append(
+                    f"グラフ {cid}: 項目 {key} の列 {column} の型 {t} は使えません"
+                    "（計算列で CAST してください）"
+                )
+                return None
+            return t
+
+        if c["type"] != "table":
+            need(c["x"], "x")
+        if c.get("color"):
+            need(c["color"], "color")
+        if c["type"] == "table":
+            allowed = [name for name, t in types.items() if col.is_allowed(t)]
+            errors.extend(_table_option_errors(cid, c, allowed))
+            for name in c.get("columns", []):
+                need(name, "columns")
+        if c.get("agg", "count") in ("sum", "mean"):
+            t = need(c["agg_column"], "agg_column")
+            if t is not None and not col.is_numeric(t):
+                errors.append(
+                    f"グラフ {cid}: 項目 agg_column の列 {c['agg_column']}（{t}）は数値型ではありません"
+                )
+        if c["type"] == "flow":
+            ds = cfg.datasets[data]
+            if not ds.get("lot") or not ds.get("order"):
+                errors.append(
+                    f"グラフ {cid}: 前後工程には、データ {data} のロットの列（lot）と作業順の列（order）の設定が必要です"
+                )
+
+    for cid, m in cfg.marks.items():
+        c = cfg.charts[cid]
+        types = dict(schema.get(c["data"], []))
+        t = types.get(c.get("x", ""))
+        if t is None or not col.is_allowed(t):
+            continue  # 列の誤りは上で記録済み
+        kind = mark_kind(c, schema)
+        if kind == "range":
+            if "values" in m:
+                errors.append(
+                    f"グラフ {cid}: 項目 marks は日時の折れ線なので start・end で書いてください"
+                )
+                continue
+            start, end = m.get("start"), m.get("end")
+            ok = True
+            for v in (start, end):
+                row = con.execute("SELECT TRY_CAST(? AS DATE)", [v]).fetchone()
+                if not col.is_day_text(v) or row is None or row[0] is None:
+                    errors.append(
+                        f"グラフ {cid}: 項目 marks の値 {v!r} は日付として読めません"
+                    )
+                    ok = False
+            if ok and str(start) > str(end):
+                errors.append(
+                    f"グラフ {cid}: 項目 marks の start {start!r} が end {end!r} より後です"
+                )
+        else:
+            if "values" not in m:
+                errors.append(
+                    f"グラフ {cid}: 項目 marks は値のリスト（values）で書いてください"
+                )
+                continue
+            nt = col.normalized_type(t)
+            for v in m["values"]:
+                if v is None:
+                    continue
+                text = col.value_text(v)
+                row = con.execute(f"SELECT TRY_CAST(? AS {nt})", [text]).fetchone()
+                if row is None or not col.cast_is_exact(text, row[0], t):
+                    errors.append(
+                        f"グラフ {cid}: 項目 marks の値 {v!r} は列 {c['x']}（{t}）に合いません"
+                    )
+    return errors
+
+
+# ---------------------------------------------------------------------------
+# 保存（P2）の書き戻し
+# ---------------------------------------------------------------------------
+
+
+def merge_state(
+    original: dict[str, Any],
+    charts: dict[str, Any],
+    marks: dict[str, Any],
+    original_dir: Path,
+    out_dir: Path,
+    available_columns: dict[str, list[str]] | None = None,
+) -> dict[str, Any]:
+    """元の設定に、画面の状態（各グラフの画面で扱う項目とマーキング）を書き戻した設定を返す。
+
+    画面で扱う項目は状態どおりに置き換え、状態に無い項目は削除する。それ以外の項目（`title`・未知のキー）と、
+    グラフ以外のキー（`datasets`・`layout`・`series_order` など）は元のまま残す。
+    別のディレクトリに保存するときは、`datasets` の相対パスを保存先から見た相対パスに書き換える。
+    """
+    out = copy.deepcopy(original)
+    for cid, state in charts.items():
+        if cid not in out.get("charts", {}):
+            continue
+        target = out["charts"][cid]
+        for key in SCREEN_KEYS:
+            if key in state:
+                target[key] = copy.deepcopy(state[key])
+            elif key == "x_tick_angle" and state.get("type") in (
+                "bar",
+                "pareto",
+                "line",
+            ):
+                continue  # JSON 専用の角度は画面から送られなくても保持する
+            else:
+                target.pop(key, None)
+    for cid, target in out["charts"].items():
+        available = (
+            available_columns.get(target.get("data"), [])
+            if available_columns is not None
+            else None
+        )
+        errors = chart_display_errors(cid, target, available)
+        if errors:
+            raise ConfigError(errors)
+        _normalize_stacked_chart(target)
+    if marks:
+        out["marks"] = copy.deepcopy(marks)
+    else:
+        out.pop("marks", None)
+    if original_dir.resolve() != out_dir.resolve():
+        for ds in out.get("datasets", {}).values():
+            p = ds.get("path") if isinstance(ds, dict) else None
+            if isinstance(p, str) and not Path(p).is_absolute():
+                absolute = (original_dir / p).resolve()
+                try:
+                    ds["path"] = Path(
+                        os.path.relpath(absolute, out_dir.resolve())
+                    ).as_posix()
+                except ValueError:  # 別のドライブなど
+                    ds["path"] = str(absolute)
+    return out

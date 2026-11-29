@@ -1,0 +1,453 @@
+// data_explorer のブラウザ側の純粋関数（DOM に触れない）。
+// 状態 state = {charts: {<id>: 設定}, marks: {<id>: マーキング}, clientNotes: {<id>: [文字列]}}
+// meta = Explorer.meta()（GET /api/meta）の応答。どの関数も引数を書き換えず、新しい値を返す。
+// 仕様: .steering/20261127-data-explorer/design.md「画面（ブラウザ側）」の状態遷移の表、
+//       tasklist.md「ブラウザ側の純粋関数」の表。
+
+const INT_TYPES = new Set([
+  "TINYINT", "SMALLINT", "INTEGER", "BIGINT", "HUGEINT",
+  "UTINYINT", "USMALLINT", "UINTEGER", "UBIGINT", "UHUGEINT",
+]);
+const FLOAT_TYPES = new Set(["FLOAT", "DOUBLE"]);
+const DATETIME_TYPES = new Set(["DATE", "TIMESTAMP"]);
+const MARKABLE = new Set(["bar", "line", "pareto"]);
+export const COLOR_LIMIT = 20;
+
+export const LIGHT_PALETTE = [
+  "#636efa", "#ef553b", "#00cc96", "#ab63fa", "#ffa15a",
+  "#19d3f3", "#ff6692", "#b6e880", "#ff97ff", "#fecb52",
+];
+export const DARK_PALETTE = [
+  "#338ced", "#e76624", "#00a888", "#d28e05", "#e24d8b", "#0aac23", "#9887ef", "#eb6263",
+];
+export const OTHER_SERIES_COLOR = "#9c9c9c";
+
+function clone(v) {
+  return v === undefined ? undefined : structuredClone(v);
+}
+
+function isDecimal(t) {
+  return /^DECIMAL\(\d+,\s*\d+\)$/.test(t);
+}
+
+export function isAllowedType(t) {
+  return INT_TYPES.has(t) || FLOAT_TYPES.has(t) || DATETIME_TYPES.has(t) ||
+    t === "VARCHAR" || t === "BOOLEAN" || isDecimal(t) || String(t).startsWith("ENUM(");
+}
+
+export function isNumericType(t) {
+  return INT_TYPES.has(t) || FLOAT_TYPES.has(t) || isDecimal(t);
+}
+
+export function isDatetimeType(t) {
+  return DATETIME_TYPES.has(t);
+}
+
+/** データの列（許可リストの型だけ）を [名前, 型] の配列で返す。 */
+export function allowedColumns(meta, data) {
+  const cols = (meta.schema && meta.schema[data]) || [];
+  return cols.filter(([, t]) => isAllowedType(t));
+}
+
+export function columnType(meta, data, column) {
+  const cols = (meta.schema && meta.schema[data]) || [];
+  const hit = cols.find(([n]) => n === column);
+  return hit ? hit[1] : null;
+}
+
+/** 折れ線で横軸が日時なら "range"、それ以外は "values"。 */
+export function markKind(meta, chart) {
+  if (chart.type === "line" && isDatetimeType(columnType(meta, chart.data, chart.x))) return "range";
+  return "values";
+}
+
+function parseIntInRange(input, min, max) {
+  if (typeof input === "number") {
+    return Number.isInteger(input) && input >= min && input <= max ? input : null;
+  }
+  if (typeof input === "string") {
+    const s = input.trim();
+    if (!/^\d+$/.test(s)) return null;
+    const v = Number(s);
+    return v >= min && v <= max ? v : null;
+  }
+  return null;
+}
+
+/** 上位N: 1以上の整数なら input、それ以外は prev。 */
+export function validateTopN(input, prev) {
+  const v = parseIntInRange(input, 1, Number.MAX_SAFE_INTEGER);
+  return v === null ? prev : v;
+}
+
+/** 前後の工程数: 1〜20の整数なら input、それ以外は prev。 */
+export function validateSteps(input, prev) {
+  const v = parseIntInRange(input, 1, 20);
+  return v === null ? prev : v;
+}
+
+/** id の参照先を newRefs にしたとき循環するか。 */
+export function hasCycle(charts, id, newRefs) {
+  const refsOf = (cid) => (cid === id ? newRefs : ((charts[cid] && charts[cid].ref) || []));
+  const stack = [...(newRefs || [])];
+  const seen = new Set();
+  while (stack.length) {
+    const r = stack.pop();
+    if (r === id) return true;
+    if (seen.has(r) || !charts[r]) continue;
+    seen.add(r);
+    stack.push(...refsOf(r));
+  }
+  return false;
+}
+
+/** 変わったグラフと、参照の逆向きにたどった下流の全て（重複なし）。 */
+export function affectedCharts(charts, changedId) {
+  const out = [changedId];
+  const seen = new Set(out);
+  for (let i = 0; i < out.length; i++) {
+    const cur = out[i];
+    for (const [cid, c] of Object.entries(charts)) {
+      if (!seen.has(cid) && (c.ref || []).includes(cur)) {
+        seen.add(cid);
+        out.push(cid);
+      }
+    }
+  }
+  return out;
+}
+
+export function colorInfo(meta, data, column) {
+  return (meta.color_values || {})[`${data}.${column}`] || null;
+}
+
+/** 色分けに使える列か（値が20種類以下）。 */
+export function colorUsable(meta, data, column) {
+  const info = colorInfo(meta, data, column);
+  return !!info && !info.over_limit && Number.isInteger(info.count) && info.count <= COLOR_LIMIT;
+}
+
+/** 差を選べるか（色分けがあり、値がちょうど2種類）。 */
+export function diffSelectable(meta, chart) {
+  if (chart.bar_mode === "stack" || !chart.color) return false;
+  if (!colorUsable(meta, chart.data, chart.color)) return false;
+  return colorInfo(meta, chart.data, chart.color).count === 2;
+}
+
+/** 差が選べない間（または差 OFF の間）の absdiff は value として扱う。 */
+export function effectiveSort(meta, chart) {
+  const sort = chart.sort || "value";
+  if (sort === "absdiff" && !(chart.diff && diffSelectable(meta, chart))) return "value";
+  return sort;
+}
+
+function valueKey(v) {
+  return v === null || v === undefined ? "\u0000null" : `${typeof v}:${String(v)}`;
+}
+
+/** 10進数の文字列を比べられる形にする（"007"→"7"、"1.50"→"1.5"、"-0"→"0"）。形が違えば null。 */
+function canonDecimal(s) {
+  const m = /^([+-]?)(\d+)(?:\.(\d+))?$/.exec(s.trim());
+  if (!m) return null;
+  const int = m[2].replace(/^0+(?=\d)/, "");
+  const frac = (m[3] || "").replace(/0+$/, "");
+  const body = frac ? `${int}.${frac}` : int;
+  return body === "0" ? "0" : (m[1] === "-" ? "-" : "") + body;
+}
+
+/**
+ * 設定ファイルの値（系列の順）とデータの値を、列の型に合わせて同一視するキー（サーバーの `_match_key` と同じ規則）。
+ * 数値の列は数として比べ（2 と 2.0、"1.50" と 1.5）、それ以外は文字列で比べる（true と "true"）。
+ */
+function matchKey(v, type) {
+  if (v === null || v === undefined || (typeof v === "number" && Number.isNaN(v))) return "\u0000null";
+  if (isNumericType(type) && typeof v !== "boolean") {
+    const c = canonDecimal(String(v));
+    if (c !== null) return `n:${c}`;
+    const n = Number(v);
+    if (!Number.isNaN(n)) return `n:${String(n)}`;
+  }
+  return `s:${String(v)}`;
+}
+
+/** 色分け列の値 → 色。ライトテーマは common と同じ順番でパレットを繰り返す。 */
+export function seriesColors(meta, data, column, palette = LIGHT_PALETTE) {
+  const info = colorInfo(meta, data, column);
+  const values = info && info.values ? [...info.values] : [];
+  const order = ((meta.config && meta.config.series_order) || {})[column] || [];
+  const type = columnType(meta, data, column);
+  const ordered = [];
+  const used = new Set();
+  for (const o of order) {
+    const hit = values.find((v) => matchKey(v, type) === matchKey(o, type));
+    if (hit !== undefined && !used.has(valueKey(hit))) {
+      ordered.push(hit);
+      used.add(valueKey(hit));
+    }
+  }
+  for (const v of values) if (!used.has(valueKey(v))) ordered.push(v);
+  const out = new Map();
+  ordered.forEach((v, i) => {
+    const index = palette === LIGHT_PALETTE ? i % palette.length : i;
+    out.set(valueKey(v), palette[index] || OTHER_SERIES_COLOR);
+  });
+  return { get: (v) => out.get(valueKey(v)) || OTHER_SERIES_COLOR, order: ordered };
+}
+
+function toDay(x) {
+  if (x instanceof Date) return x.toISOString().slice(0, 10);
+  if (typeof x === "number") return new Date(x).toISOString().slice(0, 10);
+  return String(x).slice(0, 10);
+}
+
+/** ドラッグ範囲を日（YYYY-MM-DD）に丸める（ドラッグがかかった日を開始日〜終了日にする）。 */
+export function roundRangeToDays(x0, x1) {
+  let a = toDay(x0);
+  let b = toDay(x1);
+  if (a > b) [a, b] = [b, a];
+  return { start: a, end: b };
+}
+
+/** 日時でない折れ線で、ドラッグ範囲 x0〜x1（カテゴリ軸の位置）にかかるカテゴリ。 */
+export function rangeToCategories(categories, x0, x1) {
+  // カテゴリ i の幅は [i−0.5, i+0.5]。ドラッグの範囲が少しでも重なるカテゴリを含める
+  const lo = Math.floor(Math.min(x0, x1) - 0.5) + 1;
+  const hi = Math.ceil(Math.max(x0, x1) + 0.5) - 1;
+  const out = [];
+  for (let i = Math.max(lo, 0); i <= Math.min(hi, categories.length - 1); i++) out.push(categories[i]);
+  return out;
+}
+
+/** /api/chart に送る要求。 */
+export function buildChartRequest(state, chartId) {
+  const marks = {};
+  for (const [cid, m] of Object.entries(state.marks || {})) {
+    if (m !== null && m !== undefined) marks[cid] = clone(m);
+  }
+  return { chart: chartId, charts: clone(state.charts), marks };
+}
+
+function referencedBy(charts, id) {
+  return Object.entries(charts).filter(([, c]) => (c.ref || []).includes(id)).map(([cid]) => cid);
+}
+
+function unmark(state, id) {
+  delete state.marks[id];
+}
+
+/** 状態遷移（design.md の状態遷移の表）。受け付けない操作は rejected に理由を入れ、state は元のまま。 */
+export function applyOp(state, meta, op) {
+  const id = op.chart;
+  if (!state.charts || !state.charts[id]) {
+    return { state, rejected: `グラフ ${id} がありません` };
+  }
+  const s = clone(state);
+  s.marks = s.marks || {};
+  s.clientNotes = s.clientNotes || {};
+  const c = s.charts[id];
+  switch (op.type) {
+    case "setData": {
+      const data = op.value;
+      const cols = allowedColumns(meta, data);
+      const names = cols.map(([n]) => n);
+      const notes = [];
+      c.data = data;
+      if (c.type !== "table") {
+        if (!names.includes(c.x) && names.length) {
+          const old = c.x;
+          c.x = names[0];
+          notes.push(`横軸 ${old} はデータ ${data} に無いため ${c.x} に変えました`);
+        }
+        if (c.color && !names.includes(c.color)) {
+          notes.push(`色分け ${c.color} はデータ ${data} に無いため「なし」にしました`);
+          c.color = null;
+          delete c.diff_order;
+        }
+        if (c.agg && c.agg !== "count") {
+          const t = columnType(meta, data, c.agg_column);
+          if (!t || !isNumericType(t)) {
+            c.agg = "count";
+            delete c.agg_column;
+            notes.push("縦軸を件数に戻しました");
+          }
+        }
+      } else {
+        const kept = (c.columns || []).filter((n) => names.includes(n));
+        if (kept.length) {
+          c.columns = kept;
+        } else {
+          c.columns = names;
+          notes.push(`表示列をデータ ${data} の全列にしました`);
+        }
+        if (c.table_filters) {
+          c.table_filters = Object.fromEntries(Object.entries(c.table_filters).filter(([column]) => c.columns.includes(column)));
+        }
+        if (c.table_sort && !c.columns.includes(c.table_sort.column)) delete c.table_sort;
+      }
+      s.clientNotes[id] = notes;
+      unmark(s, id);
+      break;
+    }
+    case "setX":
+      c.x = op.value;
+      unmark(s, id);
+      break;
+    case "setColor":
+      c.color = op.value === "" || op.value === undefined ? null : op.value;
+      delete c.diff_order;
+      break;
+    case "setRef": {
+      const refs = Array.isArray(op.value) ? [...op.value] : (op.value ? [op.value] : []);
+      if (hasCycle(s.charts, id, refs)) {
+        return {
+          state,
+          rejected: `参照が循環するため、${id} の参照先を ${refs.join("・")} にできません`,
+        };
+      }
+      const bad = refs.filter((r) => !s.charts[r] || !MARKABLE.has(s.charts[r].type));
+      if (bad.length) {
+        return { state, rejected: `${bad.join("・")} は参照先にできません（前後工程・テーブル）` };
+      }
+      c.ref = refs;
+      break;
+    }
+    case "setBarMode":
+      if (!["bar", "pareto"].includes(c.type) || !["group", "stack"].includes(op.value)) {
+        return { state, rejected: "この配置は選べません" };
+      }
+      c.bar_mode = op.value;
+      if (op.value === "stack") {
+        c.diff = false;
+        if (c.sort === "absdiff") c.sort = "value";
+      }
+      break;
+    case "setTableFilter": {
+      if (c.type !== "table" || !c.columns.includes(op.column) || typeof op.value !== "string") {
+        return { state, rejected: "表示列と絞り込み文字列を指定してください" };
+      }
+      c.table_filters = { ...c.table_filters, [op.column]: op.value };
+      if (!op.value) delete c.table_filters[op.column];
+      break;
+    }
+    case "cycleTableSort": {
+      if (c.type !== "table" || !c.columns.includes(op.column)) {
+        return { state, rejected: "表示されている列を選んでください" };
+      }
+      const current = c.table_sort?.column === op.column ? c.table_sort.direction : null;
+      if (current === "desc") delete c.table_sort;
+      else c.table_sort = { column: op.column, direction: current === "asc" ? "desc" : "asc" };
+      break;
+    }
+    case "setSort":
+      c.sort = op.value;
+      break;
+    case "setTopN":
+      c.top_n = validateTopN(op.value, c.top_n ?? 30);
+      break;
+    case "setSteps":
+      c.steps = validateSteps(op.value, c.steps ?? 5);
+      break;
+    case "setDiff":
+      c.diff = !!op.value && diffSelectable(meta, c);
+      break;
+    case "setAgg":
+      c.agg = op.value;
+      if (op.value === "count") delete c.agg_column;
+      else if (op.column !== undefined) c.agg_column = op.column;
+      break;
+    case "setAggColumn":
+      c.agg_column = op.value;
+      break;
+    case "setType": {
+      const type = op.value;
+      if (type === "flow" || type === "table") {
+        const by = referencedBy(s.charts, id);
+        if (by.length) {
+          return {
+            state,
+            rejected: `${id} は ${by.join("・")} から参照されているため、前後工程・テーブルにはできません`,
+          };
+        }
+      }
+      const prevType = c.type;
+      c.type = type;
+      if (!["bar", "pareto"].includes(type)) delete c.bar_mode;
+      if (!MARKABLE.has(type)) delete c.x_tick_angle;
+      const names = allowedColumns(meta, c.data).map(([n]) => n);
+      if (type === "bar") {
+        c.sort = c.diff && diffSelectable(meta, c) ? "absdiff" : "value";
+        c.top_n = c.top_n ?? 30;
+      }
+      if (type === "pareto") c.top_n = c.top_n ?? 30;
+      if (type === "flow") c.steps = c.steps ?? 5;
+      if (type === "table") {
+        if (!c.columns || !c.columns.length) c.columns = names;
+      } else if (prevType === "table") {
+        delete c.table_filters;
+        delete c.table_sort;
+        c.x = c.x || (c.columns && c.columns[0]) || names[0];
+        c.color = null;
+      }
+      if (type === "table" || type === "flow") {
+        // 前後工程・テーブルはマーキングできないので、他のグラフの参照先からも外れる（参照されていない前提）
+      }
+      unmark(s, id);
+      break;
+    }
+    case "click": {
+      const cur = (s.marks[id] && s.marks[id].values) || [];
+      let next;
+      if (op.additive) {
+        const k = valueKey(op.value);
+        next = cur.some((v) => valueKey(v) === k)
+          ? cur.filter((v) => valueKey(v) !== k)
+          : [...cur, op.value];
+      } else {
+        next = [op.value];
+      }
+      if (next.length) s.marks[id] = { values: next };
+      else unmark(s, id);
+      break;
+    }
+    case "dblclickBlank":
+      unmark(s, id);
+      break;
+    case "select": {
+      const r = op.range;
+      if (Array.isArray(r)) {
+        if (r.length) s.marks[id] = { values: [...r] };
+        else unmark(s, id);
+      } else if (r && r.values) {
+        if (r.values.length) s.marks[id] = { values: [...r.values] };
+        else unmark(s, id);
+      } else if (r && r.start && r.end) {
+        s.marks[id] = { start: r.start, end: r.end };
+      }
+      break;
+    }
+    default:
+      return { state, rejected: `操作 ${op.type} は使えません` };
+  }
+  return { state: s, rejected: null };
+}
+
+/** マーキングの表示文（「マーキング中: …」）。 */
+export function markingLabel(mark) {
+  if (!mark) return "";
+  if (mark.values) {
+    return "マーキング中: " + mark.values.map((v) => (v === null ? "(NULL)" : String(v))).join(", ");
+  }
+  if (mark.start) return `マーキング中: ${mark.start}〜${mark.end}`;
+  return "";
+}
+
+/** Plotly のラベル・ホバーに渡す文字列のエスケープ。 */
+export function escapeLabel(text) {
+  return String(text).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+/** 横軸のラベルを20文字で切る。 */
+export function shortLabel(text, max = 20) {
+  const s = String(text);
+  return s.length > max ? s.slice(0, max - 1) + "…" : s;
+}
