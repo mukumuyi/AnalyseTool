@@ -11,6 +11,7 @@ import json
 import os
 from dataclasses import dataclass
 from pathlib import Path
+from string import ascii_lowercase, ascii_uppercase
 from typing import Any
 
 import duckdb
@@ -43,6 +44,8 @@ SCREEN_KEYS = (
     "bar_mode",
 )
 _DUP = "__duplicate_keys__"
+# DuckDB の識別子は ASCII の大文字小文字だけを区別しない。
+_IDENTIFIER_CASE = str.maketrans(ascii_uppercase, ascii_lowercase)
 
 
 class ConfigError(Exception):
@@ -217,6 +220,22 @@ def _check_datasets(datasets: dict[str, Any], errors: list[str]) -> None:
                 errors.append(f"データ {name}: 列名 {sc} は __ で始めてはいけません")
         elif not isinstance(ds.get("path"), str) or not ds.get("path"):
             errors.append(f"データ {name}: path（Parquet のパス）が必要です")
+        if "compact_datetime_columns" in ds:
+            selected = ds["compact_datetime_columns"]
+            if union is not None:
+                errors.append(
+                    f"データ {name}: compact_datetime_columns は単独データに指定してください"
+                )
+            elif not _is_str_list(selected) or not all(selected):
+                errors.append(
+                    f"データ {name}: compact_datetime_columns は空でない列名のリストにしてください"
+                )
+            elif len(
+                {column.translate(_IDENTIFIER_CASE) for column in selected}
+            ) != len(selected):
+                errors.append(
+                    f"データ {name}: compact_datetime_columns に同じ列名があります"
+                )
         for key in ("lot", "order"):
             if key in ds and not (_is_str_list(ds[key]) and ds[key]):
                 errors.append(f"データ {name}: {key} は列名のリストにしてください")

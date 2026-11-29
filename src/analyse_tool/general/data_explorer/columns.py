@@ -48,7 +48,7 @@ def is_decimal(type_name: str) -> bool:
 def is_allowed(type_name: str) -> bool:
     """許可リストの型か（design.md「値の正規化」の列挙）。"""
     return (
-        type_name in _INT_TYPES
+        is_integer(type_name)
         or type_name in _FLOAT_TYPES
         or type_name in _DATETIME_TYPES
         or type_name in {"VARCHAR", "BOOLEAN"}
@@ -57,9 +57,13 @@ def is_allowed(type_name: str) -> bool:
     )
 
 
+def is_integer(type_name: str) -> bool:
+    return type_name in _INT_TYPES
+
+
 def is_numeric(type_name: str) -> bool:
     """合計・平均に使える数値型か。"""
-    return type_name in _INT_TYPES or type_name in _FLOAT_TYPES or is_decimal(type_name)
+    return is_integer(type_name) or type_name in _FLOAT_TYPES or is_decimal(type_name)
 
 
 def is_datetime(type_name: str) -> bool:
@@ -123,7 +127,7 @@ def cast_is_exact(text: str, casted: Any, type_name: str) -> bool:
     """
     if casted is None:
         return False
-    if type_name in _INT_TYPES or is_decimal(type_name):
+    if is_integer(type_name) or is_decimal(type_name):
         try:
             return Decimal(text.strip()) == Decimal(str(casted))
         except InvalidOperation:
