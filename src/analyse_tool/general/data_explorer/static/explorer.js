@@ -9,7 +9,7 @@ const seq = {}; // グラフごとの要求の連番（古い応答は捨てる�
 const view = {}; // グラフごとの描画中のカテゴリ（クリック → 値の対応）
 const lastBarClick = {}; // グラフごとの、最後に棒をクリックした時刻
 
-const TYPE_LABELS = { bar: "棒", line: "折れ線", pareto: "パレート図", flow: "前後工程", table: "テーブル" };
+const TYPE_LABELS = { bar: "棒", line: "折れ線", pareto: "パレート図", flow: "前後工程", table: "テーブル", gantt: "ガント" };
 const SORT_LABELS = { value: "値の降順", name: "名前の昇順", absdiff: "差の絶対値の降順" };
 const AGG_LABELS = { count: "件数", sum: "合計", mean: "平均" };
 
@@ -157,7 +157,8 @@ function renderSettings(id) {
     ),
   );
   if (c.type !== "table") {
-    box.appendChild(select("横軸", cols.map((n) => [n, n]), c.x, (v) => apply({ type: "setX", chart: id, value: v })));
+    if (c.type === "gantt") renderGanttSettings(box, id, c);
+    else box.appendChild(select("横軸", cols.map((n) => [n, n]), c.x, (v) => apply({ type: "setX", chart: id, value: v })));
     const colorCols = cols.filter((n) => core.colorUsable(meta, c.data, n));
     box.appendChild(
       select("色分け", [["", "なし"], ...colorCols.map((n) => [n, n])], c.color || "", (v) =>
@@ -207,7 +208,7 @@ function renderSettings(id) {
       }),
     );
   }
-  if (c.type !== "table") {
+  if (c.type !== "table" && c.type !== "gantt") {
     const numeric = core
       .allowedColumns(meta, c.data)
       .filter(([, t]) => core.isNumericType(t))
@@ -233,6 +234,31 @@ function renderSettings(id) {
       apply({ type: "setBarMode", chart: id, value }),
     ));
   }
+}
+
+function renderGanttSettings(box, id, chart) {
+  const columns = core.allowedColumns(meta, chart.data);
+  const gantt = chart.gantt;
+  for (const [role, label] of Object.entries(core.GANTT_ROLES)) {
+    const options = columns.filter(([, type]) => !["start", "end"].includes(role) || core.isDatetimeType(type));
+    box.appendChild(select(label, [["", role === "mask" ? "なし" : "選択"], ...options.map(([name]) => [name, name])],
+      options.some(([name]) => name === gantt[role]) ? gantt[role] : "", value =>
+        apply({ type: "setGanttColumn", chart: id, column: role, value })));
+  }
+  const lanes = [["equipment", "設備別"], ["lot", "ロット別"]];
+  const mask = core.ganttMaskAvailable(meta, chart);
+  if (mask) lanes.push(["mask", "マスク別"]);
+  box.appendChild(select("表示単位", lanes, gantt.lane === "mask" && !mask ? "equipment" : gantt.lane, value =>
+    apply({ type: "setGanttLane", chart: id, value })));
+  const limit = gantt.lane_limit ?? core.GANTT_DEFAULT_LANE_LIMIT;
+  box.appendChild(numberInput("最大レーン数", limit, (value, input) => {
+    const next = input.valueAsNumber;
+    if (!input.checkValidity() || !Number.isSafeInteger(next) || next < 1) {
+      input.value = String(limit);
+    } else if (next !== limit) {
+      apply({ type: "setGanttLaneLimit", chart: id, value: next });
+    }
+  }));
 }
 
 // ---------------------------------------------------------------------------
@@ -283,7 +309,11 @@ function setNotes(id, resp) {
 
 // Plotly のグラフを外す（purge でイベントの登録も外れるので、次に描くときに登録し直す）
 function resetPlot(body) {
-  if (window.Plotly) window.Plotly.purge(body);
+  if (window.Plotly) {
+    const gantt = body.querySelector(".gantt-plot");
+    if (gantt) window.Plotly.purge(gantt);
+    window.Plotly.purge(body);
+  }
   body.classList.remove("js-plotly-plot");
   body.dataset.bound = "";
 }
@@ -320,7 +350,13 @@ function draw(id, resp) {
     drawn(id);
     return;
   }
+  if (resp.kind === "gantt") {
+    drawGantt(id, body, c, resp);
+    return;
+  }
   if (!body.classList.contains("js-plotly-plot")) {
+    const gantt = body.querySelector(".gantt-plot");
+    if (gantt) window.Plotly.purge(gantt);
     body.replaceChildren();
     body.dataset.bound = "";
   }
@@ -330,6 +366,112 @@ function draw(id, resp) {
   else fig = lineFigure(id, c, resp);
   window.Plotly.react(body, fig.data, fig.layout, PLOT_CONFIG).then(() => {
     bindEvents(id, body);
+    drawn(id);
+  });
+}
+
+function ganttTime(value) {
+  const fraction = value.split(".")[1]?.slice(3);
+  return Date.parse(value + "Z") + (fraction ? Number("0." + fraction) : 0);
+}
+
+function ganttFigure(id, chart, resp) {
+  const groups = resp.lanes.map(() => []);
+  for (const interval of resp.intervals) groups[interval.lane].push(interval);
+  const layout = baseLayout(id, chart);
+  const colors = seriesColorFn(chart, resp);
+  const traces = new Map();
+  const makeTrace = (label, color) => ({
+      type: "bar", orientation: "h", name: core.escapeLabel(label),
+      x: [], base: [], y: [], width: 0.76, customdata: [], hovertext: [],
+      marker: { color },
+      ...(resp.hover_columns.length
+        ? { hovertemplate: "%{hovertext}<extra></extra>" }
+        : { hoverinfo: "skip" }),
+  });
+  for (const series of resp.series.length ? resp.series : [{ value: null, label: "" }]) {
+    traces.set(valueKey(series.value), makeTrace(series.label, colors(series.value)));
+  }
+  let other;
+  let row = 0;
+  const tickvals = groups.map((intervals, lane) => {
+    const ends = [];
+    for (const interval of intervals) {
+      const start = ganttTime(interval.start);
+      const end = ganttTime(interval.end);
+      let slot = ends.findIndex(previousEnd => previousEnd <= start);
+      if (slot === -1) slot = ends.length;
+      ends[slot] = end;
+      const trace = traces.get(valueKey(interval.series)) || (other ??= makeTrace("その他", core.OTHER_SERIES_COLOR));
+      const lines = resp.hover_columns.map((name, i) => `${name}: ${interval.hover[i]}`);
+      trace.x.push(Math.max(end - start, 0.001));
+      trace.base.push(start);
+      trace.y.push(row + slot);
+      const fallback = `${resp.lanes[lane].label} ${interval.start}〜${interval.end}`;
+      trace.customdata.push(lines.length ? lines.join(" · ") : fallback);
+      trace.hovertext.push(lines.map(core.escapeLabel).join("<br>"));
+    }
+    const center = row + (ends.length - 1) / 2;
+    row += ends.length;
+    return center;
+  });
+  layout.height = 104 + Math.max(5, row) * 24;
+  layout.barmode = "overlay";
+  layout.showlegend = resp.series.length > 0;
+  layout.hovermode = "closest";
+  layout.dragmode = "zoom";
+  Object.assign(layout.xaxis, { type: "date", title: { text: "時刻" } });
+  if (resp.range) layout.xaxis.range = resp.range;
+  Object.assign(layout.yaxis, {
+    type: "linear", range: [row - 0.5, -0.5], fixedrange: true, tickmode: "array",
+    tickvals, ticktext: resp.lanes.map(lane => core.escapeLabel(lane.label)),
+    title: { text: { equipment: "設備", lot: "ロット", mask: "マスク" }[resp.lane] },
+  });
+  const data = [...traces.values()].filter(trace => trace.x.length);
+  if (other) data.push(other);
+  return { data, layout };
+}
+
+function bindGanttPoints(plot, showDetails) {
+  const visible = plot._fullData.filter(trace => trace.visible === true);
+  plot.querySelectorAll(".bars.trace").forEach((trace, i) => {
+    trace.querySelectorAll(".point path").forEach((point, j) => {
+      const value = visible[i]?.customdata[j];
+      if (value === undefined) return;
+      point.setAttribute("tabindex", "0");
+      point.setAttribute("aria-label", value);
+      point.onfocus = () => showDetails(value);
+    });
+  });
+}
+
+function drawGantt(id, body, chart, resp) {
+  let plot = body.querySelector(".gantt-plot");
+  let details = body.querySelector(".gantt-details");
+  if (!plot) {
+    resetPlot(body);
+    plot = el("div", { class: "gantt-plot" });
+    details = el("div", { class: "gantt-details", role: "status" });
+    details.hidden = true;
+    body.replaceChildren(details, plot);
+  }
+  details.hidden = true;
+  details.textContent = "";
+  const showDetails = value => {
+    if (!value) return;
+    details.textContent = value;
+    details.hidden = false;
+  };
+  const figure = ganttFigure(id, chart, resp);
+  plot.ganttFigure = figure;
+  window.Plotly.react(plot, figure.data, figure.layout, PLOT_CONFIG).then(() => {
+    if (plot.ganttFigure !== figure || !plot.isConnected) return;
+    if (plot.dataset.bound !== "1") {
+      plot.dataset.bound = "1";
+      plot.on("plotly_click", ev => showDetails(ev.points[0]?.customdata));
+      plot.on("plotly_afterplot", () => bindGanttPoints(plot, showDetails));
+    }
+    bindGanttPoints(plot, showDetails);
     drawn(id);
   });
 }
@@ -683,11 +825,12 @@ async function init() {
   setupTools();
   const resizeObserver = new ResizeObserver((entries) => {
     for (const { target, contentRect } of entries) {
-      if (!target.classList.contains("js-plotly-plot") || !target.layout) continue;
+      const plot = target.classList.contains("js-plotly-plot") ? target : target.querySelector(".gantt-plot");
+      if (!plot?.layout) continue;
       const chart = state.charts[target.closest(".panel").dataset.chart];
       const legend = chartLegend(chart, contentRect.width);
-      if (legend.orientation !== target.layout.legend.orientation) {
-        window.Plotly.relayout(target, { legend, autosize: true });
+      if (legend.orientation !== plot.layout.legend.orientation) {
+        window.Plotly.relayout(plot, { legend, autosize: true });
       }
     }
   });

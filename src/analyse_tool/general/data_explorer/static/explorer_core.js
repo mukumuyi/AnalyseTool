@@ -11,6 +11,31 @@ const INT_TYPES = new Set([
 const FLOAT_TYPES = new Set(["FLOAT", "DOUBLE"]);
 const DATETIME_TYPES = new Set(["DATE", "TIMESTAMP"]);
 const MARKABLE = new Set(["bar", "line", "pareto"]);
+export const GANTT_DEFAULT_LANE_LIMIT = 20;
+export const GANTT_ROLES = {
+  start: "開始日時", end: "終了日時", equipment: "設備列", lot: "ロット列", operation: "工程列", mask: "マスク列",
+};
+const GANTT_DEFAULT_COLUMNS = {
+  start: "start_time", end: "end_time", equipment: "equipment", lot: "lot", operation: "operation", mask: "mask",
+};
+
+function ganttForData(meta, chart) {
+  const gantt = { lane: "equipment", lane_limit: GANTT_DEFAULT_LANE_LIMIT, ...chart.gantt };
+  const names = allowedColumns(meta, chart.data).map(([name]) => name);
+  for (const [role, name] of Object.entries(GANTT_DEFAULT_COLUMNS)) {
+    if (!names.includes(gantt[role]) && names.includes(name) && (role !== "mask" || !gantt.mask)) {
+      gantt[role] = name;
+    }
+  }
+  if (Array.isArray(gantt.hover_columns)) {
+    gantt.hover_columns = gantt.hover_columns.filter(name => names.includes(name) || name === gantt.mask);
+  }
+  return gantt;
+}
+
+export function ganttMaskAvailable(meta, chart) {
+  return allowedColumns(meta, chart.data).some(([name]) => name === chart.gantt?.mask);
+}
 export const COLOR_LIMIT = 20;
 
 export const LIGHT_PALETTE = [
@@ -253,7 +278,7 @@ export function applyOp(state, meta, op) {
       const notes = [];
       c.data = data;
       if (c.type !== "table") {
-        if (!names.includes(c.x) && names.length) {
+        if (c.type !== "gantt" && !names.includes(c.x) && names.length) {
           const old = c.x;
           c.x = names[0];
           notes.push(`横軸 ${old} はデータ ${data} に無いため ${c.x} に変えました`);
@@ -263,7 +288,9 @@ export function applyOp(state, meta, op) {
           c.color = null;
           delete c.diff_order;
         }
-        if (c.agg && c.agg !== "count") {
+        if (c.type === "gantt") {
+          c.gantt = ganttForData(meta, c);
+        } else if (c.agg && c.agg !== "count") {
           const t = columnType(meta, data, c.agg_column);
           if (!t || !isNumericType(t)) {
             c.agg = "count";
@@ -306,7 +333,7 @@ export function applyOp(state, meta, op) {
       }
       const bad = refs.filter((r) => !s.charts[r] || !MARKABLE.has(s.charts[r].type));
       if (bad.length) {
-        return { state, rejected: `${bad.join("・")} は参照先にできません（前後工程・テーブル）` };
+        return { state, rejected: `${bad.join("・")} は参照先にできません（前後工程・テーブル・ガント）` };
       }
       c.ref = refs;
       break;
@@ -347,6 +374,29 @@ export function applyOp(state, meta, op) {
     case "setSteps":
       c.steps = validateSteps(op.value, c.steps ?? 5);
       break;
+    case "setGanttColumn":
+      if (c.type !== "gantt" || !Object.hasOwn(GANTT_ROLES, op.column)) {
+        return { state, rejected: "ガントの設定列を指定してください" };
+      }
+      if (op.column === "mask" && c.gantt.mask !== op.value && !ganttMaskAvailable(meta, c)) {
+        const old = c.gantt.mask;
+        if (Array.isArray(c.gantt.hover_columns)) c.gantt.hover_columns = c.gantt.hover_columns.filter(name => name !== old);
+      }
+      if (op.value) c.gantt[op.column] = op.value;
+      else delete c.gantt[op.column];
+      break;
+    case "setGanttLane":
+      if (c.type !== "gantt" || !["equipment", "lot", "mask"].includes(op.value)
+        || (op.value === "mask" && !ganttMaskAvailable(meta, c))) {
+        return { state, rejected: "この表示単位は選べません" };
+      }
+      c.gantt.lane = op.value;
+      break;
+    case "setGanttLaneLimit":
+      if (c.type === "gantt" && Number.isSafeInteger(op.value) && op.value >= 1) {
+        c.gantt.lane_limit = op.value;
+      }
+      break;
     case "setDiff":
       c.diff = !!op.value && diffSelectable(meta, c);
       break;
@@ -360,12 +410,12 @@ export function applyOp(state, meta, op) {
       break;
     case "setType": {
       const type = op.value;
-      if (type === "flow" || type === "table") {
+      if (!MARKABLE.has(type)) {
         const by = referencedBy(s.charts, id);
         if (by.length) {
           return {
             state,
-            rejected: `${id} は ${by.join("・")} から参照されているため、前後工程・テーブルにはできません`,
+            rejected: `${id} は ${by.join("・")} から参照されているため、${type === "gantt" ? "ガント" : "前後工程・テーブル"}にはできません`,
           };
         }
       }
@@ -380,16 +430,17 @@ export function applyOp(state, meta, op) {
       }
       if (type === "pareto") c.top_n = c.top_n ?? 30;
       if (type === "flow") c.steps = c.steps ?? 5;
-      if (type === "table") {
+      if (type === "gantt") {
+        c.gantt = ganttForData(meta, c);
+      } else if (type === "table") {
         if (!c.columns || !c.columns.length) c.columns = names;
       } else if (prevType === "table") {
         delete c.table_filters;
         delete c.table_sort;
         c.x = c.x || (c.columns && c.columns[0]) || names[0];
         c.color = null;
-      }
-      if (type === "table" || type === "flow") {
-        // 前後工程・テーブルはマーキングできないので、他のグラフの参照先からも外れる（参照されていない前提）
+      } else if (prevType === "gantt" && !names.includes(c.x)) {
+        c.x = names[0];
       }
       unmark(s, id);
       break;
