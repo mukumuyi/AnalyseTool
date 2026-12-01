@@ -284,6 +284,7 @@ function setNotes(id, resp) {
 // Plotly のグラフを外す（purge でイベントの登録も外れるので、次に描くときに登録し直す）
 function resetPlot(body) {
   if (window.Plotly) window.Plotly.purge(body);
+  body.classList.remove("js-plotly-plot");
   body.dataset.bound = "";
 }
 
@@ -347,15 +348,21 @@ function markedKeys(id) {
   return m && m.values ? new Set(m.values.map(valueKey)) : null;
 }
 
-function categoryTraces(id, c, resp, cats, xs, useMarks = true) {
+function categoryTraces(id, c, resp, cats, xs, useMarks = true, hoverLabels = null) {
   const colorOf = seriesColorFn(c, resp);
   const marked = useMarks ? markedKeys(id) : null;
-  const opacity = cats.map((cat) => (marked && !marked.has(valueKey(cat.value)) ? 0.35 : 1));
+  const opacity = useMarks
+    ? cats.map((cat) => (marked && !marked.has(valueKey(cat.value)) ? 0.35 : 1))
+    : 1;
   const outline = {
-    color: cats.map((cat) => (marked && marked.has(valueKey(cat.value)) ? cssVar("--text-primary") : "rgba(0,0,0,0)")),
+    color: useMarks
+      ? cats.map((cat) => (marked && marked.has(valueKey(cat.value)) ? cssVar("--text-primary") : "rgba(0,0,0,0)"))
+      : "rgba(0,0,0,0)",
     width: 2,
   };
-  const labels = cats.map((cat) => core.escapeLabel(cat.label));
+  const labels = hoverLabels
+    ? hoverLabels.map(core.escapeLabel)
+    : cats.map((cat) => core.escapeLabel(cat.label));
   const traces = resp.series.map((s, i) => ({
     type: "bar",
     name: core.escapeLabel(s.value === null && resp.series.length === 1 ? AGG_LABELS[c.agg || "count"] : s.label),
@@ -499,7 +506,7 @@ function flowFigure(id, c, resp) {
       },
     ];
   }
-  const data = categoryTraces(id, c, resp, cats, xs, false);
+  const data = categoryTraces(id, c, resp, cats, xs, false, texts);
   return { data, layout };
 }
 
