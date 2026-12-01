@@ -244,7 +244,19 @@ def values_condition_sql(
     has_null = any(to_json_value(v) is None for v in values)
     parts: list[str] = []
     params: list[Any] = []
-    if non_null:
+    if len(non_null) == 1:
+        if type_name == "VARCHAR" and non_null[0]:
+            # 照合順序によって空文字と同一視される値は正規化後も除外する。
+            parts.append(
+                f'({ref} COLLATE "binary" = CAST(? AS VARCHAR) AND {expr} IS NOT NULL)'
+            )
+        else:
+            match_expr = (
+                f'({expr}) COLLATE "binary"' if col.is_text(type_name) else expr
+            )
+            parts.append(f"{match_expr} = CAST(? AS {nt})")
+        params.append(non_null[0])
+    elif non_null:
         parts.append(f"list_contains(CAST(CAST(? AS VARCHAR[]) AS {nt}[]), {expr})")
         params.append(non_null)
     if has_null:
@@ -254,8 +266,8 @@ def values_condition_sql(
     return "(" + " OR ".join(parts) + ")", params
 
 
-def range_condition_sql(column: str) -> str:
-    q = col.quote_ident(column)
+def range_condition_sql(column: str, alias: str = "") -> str:
+    q = (alias + "." if alias else "") + col.quote_ident(column)
     return f"({q} >= CAST(? AS DATE) AND {q} < CAST(? AS DATE) + INTERVAL 1 DAY)"
 
 
@@ -466,17 +478,19 @@ class _Query:
         self._err_memo[cid] = msg
         return msg
 
-    def where(self, conds: list[Condition], cid: str) -> tuple[str, list[Any]]:
+    def where(
+        self, conds: list[Condition], cid: str, alias: str = ""
+    ) -> tuple[str, list[Any]]:
         d = self.dataset(cid)
         parts: list[str] = []
         params: list[Any] = []
         for cond in conds:
             t = d.types[cond.column]
             if cond.kind == "range":
-                parts.append(range_condition_sql(cond.column))
+                parts.append(range_condition_sql(cond.column, alias))
                 params.extend([cond.start, cond.end])
             else:
-                sql, ps = values_condition_sql(cond.column, t, list(cond.values))
+                sql, ps = values_condition_sql(cond.column, t, list(cond.values), alias)
                 parts.append(sql)
                 params.extend(ps)
         return (" AND ".join(parts) if parts else "TRUE"), params
@@ -518,6 +532,8 @@ class _Query:
         }[ctype]
         # 優先順位 2: データが0行
         if d.rows == 0:
+            if ctype == "flow" and d.flow_columns and c.get("agg") == "count":
+                return self.run_flow()
             out: dict[str, Any] = {"kind": kind, "empty": True, "notes": []}
             if ctype == "table":
                 out.update(
@@ -849,6 +865,13 @@ class _Query:
         d = self.dataset(cid)
         x = c["x"]
         xt = d.types[x]
+        flow_columns = d.flow_columns if c.get("agg") == "count" else None
+        if flow_columns is not None:
+            steps = c["steps"]
+            if type(steps) is not int or not 1 <= steps <= 20:
+                raise ChartError(
+                    f"グラフ {cid}: 項目 steps は1〜20の整数を指定してください"
+                )
         base_vals: list[Any] = []
         seen: set[tuple[bool, str]] = set()
         for r in c.get("ref") or []:
@@ -877,6 +900,8 @@ class _Query:
                 "message": "前後工程には、データのロットの列と作業順の列の設定が必要です",
                 "notes": [],
             }
+        if flow_columns is not None:
+            return self.run_sequence_flow(base_vals, *flow_columns)
         color, series, notes = self.color_setup(cid)
         selectable, diff_on, m, s = self.diff_setup(cid, color, series, notes)
         diff_on = diff_on and selectable
@@ -974,6 +999,149 @@ class _Query:
             )
         out.update({"empty": False, "categories": cats, "omitted_steps": omitted})
         return out
+
+    def run_sequence_flow(
+        self, base_vals: list[Any], product: str, sequence: str
+    ) -> dict[str, Any]:
+        cid = self.cid
+        c = self.charts[cid]
+        d = self.dataset(cid)
+        if d.rows == 0:
+            return {
+                "kind": "flow",
+                "empty": True,
+                "categories": [],
+                "notes": [],
+                "omitted_steps": 0,
+            }
+
+        types = d.types
+        x = c["x"]
+        xt = types[x]
+        steps = c["steps"]
+        color, series, notes = self.color_setup(cid)
+        selectable, diff_on, m, s = self.diff_setup(cid, color, series, notes)
+        conds = self.active_conditions(cid)
+        base_where, base_params = self.where(conds, cid, "h")
+        work_where, work_params = values_condition_sql(x, xt, base_vals, "h")
+        neighbor_where, neighbor_params = self.where(
+            [cd for cd in conds if cd.kind == "range" or cd.column == product], cid, "h"
+        )
+        work_expr = col.normalized_expr("h." + col.quote_ident(x), xt)
+        if col.is_text(xt):
+            work_expr = f'({work_expr}) COLLATE "binary"'
+        # 両側に同じ単一製品の条件がある場合、結合キーから製品列を省ける。
+        single_product = any(
+            cd.column == product and cd.kind == "values" and len(cd.values) == 1
+            for cd in conds
+        )
+        product_expr = "NULL"
+        product_join = ""
+        if not single_product:
+            product_expr = col.normalized_expr(
+                "h." + col.quote_ident(product), types[product]
+            )
+            if col.is_text(types[product]):
+                product_expr = f'({product_expr}) COLLATE "binary"'
+            product_join = f"AND ({product_expr}) IS NOT DISTINCT FROM t.product"
+        sequence_expr = "h." + col.quote_ident(sequence)
+        sequence_type = types[sequence]
+        color_expr = (
+            col.normalized_expr("h." + col.quote_ident(color), types[color])
+            if color is not None
+            else "NULL"
+        )
+        name_order = col.name_order_sql(
+            'step COLLATE "binary"' if col.is_text(xt) else "step", xt
+        )
+        rows = self.cur.execute(
+            f"""
+            WITH base AS MATERIALIZED (
+                SELECT h.__lot AS lot, {product_expr} AS product, {sequence_expr} AS seq,
+                       {work_expr} AS step, {color_expr} AS series
+                FROM {d.table} AS h
+                WHERE ({base_where}) AND {work_where}
+            ), base_keys AS (
+                SELECT DISTINCT b.lot, b.product, b.seq FROM base AS b WHERE b.lot IS NOT NULL
+            ), offsets AS (
+                SELECT unnest(range(-?::BIGINT, ?::BIGINT + 1)) AS delta
+            ), targets AS (
+                SELECT b.lot, b.product, o.delta,
+                       CASE WHEN o.delta > 0 THEN TRY(b.seq + CAST(o.delta AS {sequence_type}))
+                            ELSE TRY(b.seq - CAST(-o.delta AS {sequence_type})) END AS seq
+                FROM base_keys AS b CROSS JOIN offsets AS o
+                WHERE o.delta <> 0
+            ), counts AS (
+                SELECT 0 AS delta, b.step, b.series, count(*) AS n,
+                       count(*) FILTER (WHERE b.lot IS NULL) AS untraceable
+                FROM base AS b GROUP BY b.step, b.series
+                UNION ALL
+                SELECT t.delta, {work_expr}, {color_expr}, count(*), 0
+                FROM targets AS t JOIN {d.table} AS h
+                  ON h.__lot = t.lot AND {sequence_expr} = t.seq {product_join}
+                WHERE {neighbor_where}
+                GROUP BY 1, 2, 3
+            ), categories AS (
+                SELECT delta, step, list(struct_pack(c := series, v := n)) AS values_by_series,
+                       sum(n) AS total, sum(untraceable) AS untraceable
+                FROM counts GROUP BY delta, step
+            ), ranked AS (
+                SELECT *, row_number() OVER (
+                           PARTITION BY (delta = 0) ORDER BY abs(delta), total DESC, {name_order}, delta
+                       ) AS pos,
+                       count(*) OVER (PARTITION BY (delta = 0)) AS candidates
+                FROM categories
+            )
+            SELECT delta, step, values_by_series, untraceable,
+                   CASE WHEN delta = 0 THEN 0 ELSE greatest(candidates - ?, 0) END AS omitted
+            FROM ranked WHERE delta = 0 OR pos <= ? ORDER BY delta, {name_order}
+            """,
+            [
+                *base_params,
+                *work_params,
+                steps,
+                steps,
+                *neighbor_params,
+                FLOW_STEP_LIMIT,
+                FLOW_STEP_LIMIT,
+            ],
+        ).fetchall()
+
+        untraceable = sum(row[3] for row in rows)
+        if untraceable:
+            notes.append(f"前後をたどれない {untraceable}行")
+        omitted = max((row[4] for row in rows), default=0)
+        if omitted:
+            notes.append(f"他 {omitted}工程を省略")
+        diff_indices = (series.index(m), series.index(s)) if diff_on else None
+        categories = []
+        for offset, work, counts, _, _ in rows:
+            values = self.values_by_series(counts, series, color)
+            diff = (
+                values[diff_indices[0]] - values[diff_indices[1]]
+                if diff_indices
+                else None
+            )
+            categories.append(
+                {
+                    "value": to_json_value(work),
+                    "label": label_of(work),
+                    "offset": offset,
+                    "values": values,
+                    "diff": to_json_number(diff),
+                }
+            )
+        return {
+            "kind": "flow",
+            "series": self.series_json(series, color),
+            "diff_available": selectable,
+            "diff_message": None,
+            "untraceable": untraceable,
+            "notes": notes,
+            "empty": not categories,
+            "categories": categories,
+            "omitted_steps": omitted,
+        }
 
     # --- テーブル -------------------------------------------------------------
 

@@ -239,6 +239,17 @@ def _check_datasets(datasets: dict[str, Any], errors: list[str]) -> None:
         for key in ("lot", "order"):
             if key in ds and not (_is_str_list(ds[key]) and ds[key]):
                 errors.append(f"データ {name}: {key} は列名のリストにしてください")
+        if "flow_product" in ds:
+            product = ds["flow_product"]
+            if not isinstance(product, str) or not product:
+                errors.append(f"データ {name}: flow_product は製品の列名にしてください")
+            if not ds.get("lot"):
+                errors.append(f"データ {name}: flow_product には lot が必要です")
+            order = ds.get("order")
+            if not isinstance(order, list) or len(order) != 1:
+                errors.append(
+                    f"データ {name}: flow_product には order を1列指定してください"
+                )
         computed = ds.get("computed", [])
         if not isinstance(computed, list):
             errors.append(f"データ {name}: computed はリストにしてください")

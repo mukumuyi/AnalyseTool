@@ -37,6 +37,7 @@ class Dataset:
     rows: int = 0
     has_steps: bool = False  # __lot・__pos を持つか
     color_values: dict[str, dict[str, Any]] = field(default_factory=dict)
+    flow_columns: tuple[str, str] | None = None  # (製品列, 作業順列)
 
     @property
     def types(self) -> dict[str, str]:
@@ -332,11 +333,27 @@ def build_tables(
     for name, table in finals.items():
         ds = cfg.datasets[name]
         columns = _describe(con, table)
-        names = {c for c, _ in columns}
-        lot, order = ds.get("lot"), ds.get("order")
+        types = dict(columns)
+        lot, order = ds.get("lot"), ds.get("order", [])
+        flow_columns = None
+        if (product := ds.get("flow_product")) is not None:
+            sequence = order[0]
+            product_type, sequence_type = types.get(product), types.get(sequence)
+            validation_start = len(errors)
+            if product_type is None or not col.is_allowed(product_type):
+                errors.append(
+                    f"データ {name}: 製品列 {product} が使えません（flow_product）"
+                )
+            if sequence_type is None or not col.is_integer(sequence_type):
+                errors.append(
+                    f"データ {name}: 作業順列 {sequence} は整数列を指定してください（order）"
+                )
+            if len(errors) != validation_start:
+                continue
+            flow_columns = (product, sequence)
         has_steps = False
         if lot and order:
-            missing = [c for c in [*lot, *order] if c not in names]
+            missing = [c for c in [*lot, *order] if c not in types]
             if missing:
                 errors.append(
                     f"データ {name}: ロット・作業順の列 {', '.join(missing)} がありません"
@@ -353,6 +370,7 @@ def build_tables(
             columns=columns,
             rows=_count(con, table),
             has_steps=has_steps,
+            flow_columns=flow_columns,
         )
     if errors:
         raise ConfigError(errors)
