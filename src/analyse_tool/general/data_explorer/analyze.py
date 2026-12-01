@@ -22,6 +22,7 @@ from analyse_tool.general.data_explorer.config import (
     MARKABLE_TYPES,
     chart_display_errors,
     find_cycle,
+    gantt_errors,
     with_defaults,
 )
 from analyse_tool.general.data_explorer.process import COLOR_LIMIT, Dataset
@@ -29,6 +30,7 @@ from analyse_tool.general.data_explorer.process import COLOR_LIMIT, Dataset
 LINE_CATEGORY_LIMIT = 1000
 TABLE_ROW_LIMIT = 1000
 FLOW_STEP_LIMIT = 60
+GANTT_INTERVAL_LIMIT = 1000
 _MAX_SAFE_INT = 2**53
 
 
@@ -426,6 +428,16 @@ class _Query:
         return out
 
     def applicability(self, cond: Condition, cid: str) -> str | None:
+        if cond.kind == "range" and self.charts[cid].get("type") == "gantt":
+            try:
+                start, end = self.gantt_days(cond)
+                if start > end:
+                    raise ValueError("開始日が終了日より後です")
+                if end == date.max:
+                    raise ValueError("終了日の翌日が日時の範囲を超えます")
+            except ValueError as e:
+                return f"参照先 {cond.src} の日付範囲が不正です: {e}"
+            return None
         d = self.dataset(cid)
         t = d.types.get(cond.column)
         if t is None:
@@ -507,6 +519,13 @@ class _Query:
         if errors:
             raise ChartError("\n".join(errors))
         d = self.dataset(cid)
+        if ctype == "gantt":
+            errors = gantt_errors(cid, c, d.types)
+            if errors:
+                raise ChartError("\n".join(errors))
+            if err := self.chart_error(cid):
+                return {"error": err}
+            return self.run_gantt()
         # 自分の列の検査
         if ctype != "table":
             self.column_type(cid, c.get("x"), "x")
@@ -1142,6 +1161,209 @@ class _Query:
             "categories": categories,
             "omitted_steps": omitted,
         }
+
+    # --- ガント ---------------------------------------------------------------
+
+    @staticmethod
+    def gantt_days(condition: Condition) -> tuple[date, date]:
+        """マーキングの両端を解釈する。"""
+        start, end = condition.start, condition.end
+        if not col.is_day_text(start) or not col.is_day_text(end):
+            raise ValueError("YYYY-MM-DD の開始日と終了日を指定してください")
+        return date.fromisoformat(str(start)), date.fromisoformat(str(end))
+
+    def run_gantt(self) -> dict[str, Any]:
+        cid = self.cid
+        chart = self.charts[cid]
+        d = self.dataset(cid)
+        types = d.types
+        gantt = chart["gantt"]
+        lane = gantt["lane"]
+        mask = gantt.get("mask")
+        color, series, notes = self.color_setup(cid)
+        if lane == "mask" and mask not in types:
+            lane = "equipment"
+            notes.append("マスク列がないため設備別で表示します")
+        hover_defaults = [
+            gantt["lot"],
+            gantt["operation"],
+            gantt["equipment"],
+            mask,
+            gantt["start"],
+            gantt["end"],
+            chart.get("color"),
+        ]
+        hover_columns = [
+            name
+            for name in dict.fromkeys(gantt.get("hover_columns", hover_defaults))
+            if name in types
+        ]
+        result: dict[str, Any] = {
+            "kind": "gantt",
+            "lane": lane,
+            "lanes": [],
+            "intervals": [],
+            "hover_columns": hover_columns,
+            "series": self.series_json(series, color) if color else [],
+            "notes": notes,
+            "empty": True,
+        }
+        conditions = self.active_conditions(cid)
+        days = [
+            self.gantt_days(condition)
+            for condition in conditions
+            if condition.kind == "range"
+        ]
+        bounds: tuple[datetime, datetime] | None = None
+        if days:
+            first_day = max(start for start, _ in days)
+            final_day = min(end for _, end in days)
+            bounds = (
+                datetime.combine(first_day, datetime.min.time()),
+                datetime.combine(final_day + timedelta(days=1), datetime.min.time()),
+            )
+            if bounds[0] < bounds[1]:
+                result["range"] = [to_json_value(dt) for dt in bounds]
+        if d.rows == 0:
+            return result
+        where, params = self.where(
+            [cd for cd in conditions if cd.kind == "values"], cid, "h"
+        )
+        rows = self.gantt_rows(
+            d, gantt, lane, color, hover_columns, where, params, bounds
+        )
+        invalid, omitted_lanes, omitted_intervals = rows[0][:3]
+        if invalid:
+            notes.append(f"表示できない {invalid} 行を除外")
+        if omitted_lanes:
+            notes.append(f"他 {omitted_lanes} レーンを省略")
+        if omitted_intervals:
+            notes.append(
+                f"他 {omitted_intervals} 区間を省略。期間や選択条件で絞り込めます"
+            )
+        picked = [row for row in rows if row[3] is not None]
+        lane_values = {row[3]: row[4] for row in picked}
+        order = sorted(lane_values)
+        indexes = {rank: index for index, rank in enumerate(order)}
+        result["lanes"] = [
+            {
+                "value": to_json_value(lane_values[rank]),
+                "label": label_of(lane_values[rank]),
+            }
+            for rank in order
+        ]
+        result["intervals"] = [
+            {
+                "lane": indexes[rank],
+                "start": to_json_value(start),
+                "end": to_json_value(end),
+                "series": to_json_value(series_value),
+                "hover": [label_of(value) for value in hover],
+            }
+            for _, _, _, rank, _, start, end, series_value, *hover in picked
+        ]
+        result["empty"] = not picked
+        return result
+
+    def gantt_rows(
+        self,
+        dataset: Dataset,
+        gantt: dict[str, Any],
+        lane: str,
+        color: str | None,
+        hover_columns: list[str],
+        where: str,
+        params: list[Any],
+        bounds: tuple[datetime, datetime] | None,
+    ) -> list[tuple[Any, ...]]:
+        """採用する区間と、除外・省略件数を一度の問い合わせで返す。"""
+        types = dataset.types
+        lane_column = gantt[lane]
+        lane_expr = col.normalized_expr(
+            f"h.{col.quote_ident(lane_column)}", types[lane_column]
+        )
+        lane_order = col.name_order_sql("lane_id", types[lane_column])
+        series = (
+            col.normalized_expr(f"h.{col.quote_ident(color)}", types[color])
+            if color
+            else "NULL"
+        )
+        identifiers = list(
+            dict.fromkeys(
+                name
+                for role in ("equipment", "lot", "operation", "mask")
+                if (name := gantt.get(role)) in types
+            )
+        )
+        names = dict.fromkeys([*identifiers, *hover_columns])
+        fields = {
+            name: f"v{i}"
+            for i, name in enumerate(name for name in names if name in types)
+        }
+        projection = ", ".join(
+            f"h.{col.quote_ident(name)} AS {alias}" for name, alias in fields.items()
+        )
+        sort_fields = [
+            *(fields[name] for name in identifiers),
+            "series",
+            *(fields[name] for name in hover_columns if name not in identifiers),
+        ]
+        pick_order = ", ".join(sort_fields)
+        result_order = ", ".join(f"p.{name}" for name in sort_fields)
+        hover = "".join(f", p.{fields[name]}" for name in hover_columns)
+        overlap = "TRUE"
+        range_params: list[Any] = []
+        display_params: list[Any] = []
+        start, end = "p.started", "p.ended"
+        if bounds and bounds[0] >= bounds[1]:
+            overlap = "FALSE"
+        elif bounds:
+            overlap = "started < ? AND ended > ?"
+            range_params = [bounds[1], bounds[0]]
+            # LEFT JOIN が返す空行を NULL のまま残す。
+            start = "CASE WHEN p.started IS NOT NULL THEN greatest(p.started, ?) END"
+            end = "CASE WHEN p.ended IS NOT NULL THEN least(p.ended, ?) END"
+            display_params = list(bounds)
+        return self.cur.execute(
+            f"""
+            WITH candidates AS (
+                SELECT {lane_expr} AS lane_id, CAST(h.{col.quote_ident(gantt["start"])} AS TIMESTAMP) AS started,
+                       CAST(h.{col.quote_ident(gantt["end"])} AS TIMESTAMP) AS ended,
+                       {series} AS series, {projection}
+                FROM {dataset.table} AS h WHERE {where}
+            ), checked AS MATERIALIZED (
+                SELECT *, coalesce(lane_id IS NOT NULL AND isfinite(started) AND isfinite(ended)
+                                   AND ended > started, FALSE) AS valid
+                FROM candidates
+            ), eligible AS MATERIALIZED (
+                SELECT * FROM checked WHERE valid AND ({overlap})
+            ), lane_counts AS (
+                SELECT lane_id, count(*) AS n FROM eligible GROUP BY lane_id
+            ), chosen AS (
+                SELECT lane_id, n, row_number() OVER (ORDER BY {lane_order}) AS lane_rank
+                FROM lane_counts ORDER BY lane_rank LIMIT ?
+            ), picked AS (
+                SELECT e.*, c.lane_rank FROM eligible AS e JOIN chosen AS c USING (lane_id)
+                ORDER BY started, ended, lane_rank, {pick_order} LIMIT ?
+            ), stats AS (
+                SELECT (SELECT count(*) FROM checked WHERE NOT valid) AS invalid,
+                       (SELECT count(*) FROM lane_counts) - (SELECT count(*) FROM chosen) AS omitted_lanes,
+                       greatest((SELECT coalesce(sum(n), 0) FROM chosen) - ?, 0) AS omitted_intervals
+            )
+            SELECT s.invalid, s.omitted_lanes, s.omitted_intervals,
+                   p.lane_rank, p.lane_id, {start}, {end}, p.series {hover}
+            FROM stats AS s LEFT JOIN picked AS p ON TRUE
+            ORDER BY p.started, p.ended, p.lane_rank, {result_order}
+            """,
+            [
+                *params,
+                *range_params,
+                gantt["lane_limit"],
+                GANTT_INTERVAL_LIMIT,
+                GANTT_INTERVAL_LIMIT,
+                *display_params,
+            ],
+        ).fetchall()
 
     # --- テーブル -------------------------------------------------------------
 

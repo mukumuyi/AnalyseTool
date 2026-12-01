@@ -109,7 +109,13 @@ class Explorer:
             original.pop("__duplicate_keys__", None)
             available = {name: self._columns(name) for name in self.datasets}
             merged = merge_state(
-                original, charts, marks, self.cfg.base_dir, out.parent, available
+                original,
+                charts,
+                marks,
+                self.cfg.base_dir,
+                out.parent,
+                available,
+                {name: dataset.types for name, dataset in self.datasets.items()},
             )
             save_json(out, merged)
         except Exception as e:  # noqa: BLE001 - 画面に理由を出す

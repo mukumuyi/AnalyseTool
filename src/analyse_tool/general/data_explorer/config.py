@@ -19,8 +19,11 @@ import duckdb
 from analyse_tool.general.data_explorer import columns as col
 from analyse_tool.general.data_explorer.io import read_json
 
-CHART_TYPES = ("bar", "line", "pareto", "flow", "table")
+CHART_TYPES = ("bar", "line", "pareto", "flow", "table", "gantt")
 MARKABLE_TYPES = ("bar", "line", "pareto")
+GANTT_COLUMNS = ("start", "end", "equipment", "lot", "operation")
+GANTT_LANES = ("equipment", "lot", "mask")
+GANTT_DEFAULT_LANE_LIMIT = 20
 SORTS = ("value", "name", "absdiff")
 AGGS = ("count", "sum", "mean")
 # 画面で扱う項目（保存で状態どおりに置き換える項目。design.md「保存（P2）の書き戻し」）
@@ -42,6 +45,7 @@ SCREEN_KEYS = (
     "agg_column",
     "x_tick_angle",
     "bar_mode",
+    "gantt",
 )
 _DUP = "__duplicate_keys__"
 # DuckDB の識別子は ASCII の大文字小文字だけを区別しない。
@@ -339,6 +343,61 @@ def chart_display_errors(
     return errors
 
 
+def gantt_errors(
+    cid: str, chart: dict[str, Any], types: dict[str, str] | None = None
+) -> list[str]:
+    """ガントの設定の形と、スキーマがあれば列の存在・型を検査する。"""
+    gantt = chart.get("gantt")
+    if not isinstance(gantt, dict):
+        return [_bad(cid, "gantt", gantt, "列の割り当てを指定してください")]
+    errors: list[str] = []
+    for key in GANTT_COLUMNS:
+        value = gantt.get(key)
+        if not isinstance(value, str) or not value:
+            errors.append(_bad(cid, f"gantt.{key}", value, "列名の文字列"))
+        elif types is not None:
+            t = types.get(value)
+            if t is None or not col.is_allowed(t):
+                errors.append(_bad(cid, f"gantt.{key}", value, "利用できる列名"))
+            elif key in ("start", "end") and not col.is_datetime(t):
+                errors.append(_bad(cid, f"gantt.{key}", value, "日付・日時の列"))
+    mask = gantt.get("mask")
+    if mask is not None:
+        if not isinstance(mask, str) or not mask:
+            errors.append(_bad(cid, "gantt.mask", mask, "列名の文字列"))
+        elif types is not None and mask in types and not col.is_allowed(types[mask]):
+            errors.append(_bad(cid, "gantt.mask", mask, "利用できる列名"))
+    lane = gantt.get("lane", "equipment")
+    if lane not in GANTT_LANES:
+        errors.append(_bad(cid, "gantt.lane", lane, "equipment・lot・mask のどれか"))
+    limit = gantt.get("lane_limit", GANTT_DEFAULT_LANE_LIMIT)
+    if not _is_int(limit) or not 1 <= limit <= 2**53 - 1:
+        errors.append(_bad(cid, "gantt.lane_limit", limit, "1以上の安全な整数"))
+    if "hover_columns" in gantt:
+        hover = gantt["hover_columns"]
+        if not _is_str_list(hover) or not all(hover):
+            errors.append(_bad(cid, "gantt.hover_columns", hover, "列名の配列"))
+        elif types is not None:
+            for name in hover:
+                if name == mask and name not in types:
+                    continue
+                if name not in types or not col.is_allowed(types[name]):
+                    errors.append(
+                        _bad(cid, "gantt.hover_columns", name, "利用できる列名")
+                    )
+    if (
+        types is not None
+        and (color := chart.get("color")) is not None
+        and (
+            not isinstance(color, str)
+            or color not in types
+            or not col.is_allowed(types[color])
+        )
+    ):
+        errors.append(_bad(cid, "color", color, "利用できる列名または null"))
+    return errors
+
+
 def _normalize_stacked_chart(chart: dict[str, Any]) -> None:
     if chart.get("bar_mode") == "stack":
         chart["diff"] = False
@@ -359,20 +418,24 @@ def _check_charts(
         errors.extend(chart_display_errors(cid, c))
         if ctype not in CHART_TYPES:
             errors.append(
-                _bad(cid, "type", ctype, "bar・line・pareto・flow・table のどれか")
+                _bad(
+                    cid, "type", ctype, "bar・line・pareto・flow・table・gantt のどれか"
+                )
             )
+        if ctype == "gantt":
+            errors.extend(gantt_errors(cid, c))
         data = c.get("data")
         if not isinstance(data, str):
             errors.append(_bad(cid, "data", data, "データ名の文字列"))
         elif data not in datasets:
             errors.append(f"グラフ {cid}: 項目 data のデータ {data} が見つかりません")
         if (
-            ctype != "table"
+            ctype not in ("table", "gantt")
             and ctype in CHART_TYPES
             and not isinstance(c.get("x"), str)
         ):
             errors.append(
-                _bad(cid, "x", c.get("x"), "列名の文字列。table 以外では必須")
+                _bad(cid, "x", c.get("x"), "列名の文字列。table・gantt 以外では必須")
             )
         if "color" in c and c["color"] is not None and not isinstance(c["color"], str):
             errors.append(_bad(cid, "color", c["color"], "列名の文字列または null"))
@@ -395,7 +458,7 @@ def _check_charts(
                             cid,
                             "ref",
                             ref,
-                            f"参照先 {r} は前後工程・テーブルにはできません",
+                            f"参照先 {r} は前後工程・テーブル・ガントにはできません",
                         )
                     )
         if "sort" in c and c["sort"] not in SORTS:
@@ -414,7 +477,7 @@ def _check_charts(
                 )
         if "columns" in c and not (_is_str_list(c["columns"]) and c["columns"]):
             errors.append(_bad(cid, "columns", c["columns"], "1要素以上の列名のリスト"))
-        agg = c.get("agg", "count")
+        agg = "count" if ctype == "gantt" else c.get("agg", "count")
         if agg not in AGGS:
             errors.append(_bad(cid, "agg", agg, "count・sum・mean のどれか"))
         elif agg in ("sum", "mean") and not isinstance(c.get("agg_column"), str):
@@ -532,7 +595,11 @@ def with_defaults(chart: dict[str, Any], all_columns: list[str]) -> dict[str, An
     c.setdefault("ref", [])
     if ctype != "table":
         c.setdefault("color", None)
+    if ctype not in ("table", "gantt"):
         c.setdefault("agg", "count")
+    if ctype == "gantt" and isinstance(c.get("gantt"), dict):
+        c["gantt"].setdefault("lane", "equipment")
+        c["gantt"].setdefault("lane_limit", GANTT_DEFAULT_LANE_LIMIT)
     if ctype in ("bar", "pareto", "line"):
         c.setdefault("x_tick_angle", 0)
     if ctype in ("bar", "pareto"):
@@ -598,6 +665,9 @@ def check_charts(
                 return None
             return t
 
+        if c["type"] == "gantt":
+            errors.extend(gantt_errors(cid, c, types))
+            continue
         if c["type"] != "table":
             need(c["x"], "x")
         if c.get("color"):
@@ -677,6 +747,7 @@ def merge_state(
     original_dir: Path,
     out_dir: Path,
     available_columns: dict[str, list[str]] | None = None,
+    dataset_types: dict[str, dict[str, str]] | None = None,
 ) -> dict[str, Any]:
     """元の設定に、画面の状態（各グラフの画面で扱う項目とマーキング）を書き戻した設定を返す。
 
@@ -707,6 +778,13 @@ def merge_state(
             else None
         )
         errors = chart_display_errors(cid, target, available)
+        if target.get("type") == "gantt":
+            types = (
+                dataset_types.get(target.get("data"), {})
+                if dataset_types is not None
+                else None
+            )
+            errors.extend(gantt_errors(cid, target, types))
         if errors:
             raise ConfigError(errors)
         _normalize_stacked_chart(target)
