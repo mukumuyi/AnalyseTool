@@ -8,6 +8,8 @@ let state = null;
 const seq = {}; // グラフごとの要求の連番（古い応答は捨てる）
 const view = {}; // グラフごとの描画中のカテゴリ（クリック → 値の対応）
 const ganttHistories = new Map();
+const flowViews = new Map();
+const flowSelections = new Map();
 const lastBarClick = {}; // グラフごとの、最後に棒をクリックした時刻
 
 const TYPE_LABELS = { bar: "棒", line: "折れ線", pareto: "パレート図", flow: "前後工程", table: "テーブル", gantt: "ガント" };
@@ -83,7 +85,22 @@ function apply(op) {
     refreshGanttHistory(history);
   }
   renderSettings(op.chart);
-  refresh(core.affectedCharts(state.charts, op.chart));
+  const affected = core.affectedCharts(state.charts, op.chart);
+  for (const id of affected) {
+    flowViews.delete(id);
+    if (flowSelections.delete(id)) highlightFlowSelection(id);
+  }
+  for (const id of flowSelections.keys()) {
+    if (flowTables(id).length) continue;
+    flowSelections.delete(id);
+    highlightFlowSelection(id);
+  }
+  if (op.type === "setType" || op.type === "setData") {
+    for (const [id, chart] of Object.entries(state.charts)) {
+      if (id !== op.chart && chart.type === "table") renderSettings(id);
+    }
+  }
+  refresh(affected);
 }
 
 function refresh(ids) {
@@ -92,6 +109,10 @@ function refresh(ids) {
     seq[id] = (seq[id] || 0) + 1;
     const mine = seq[id];
     const req = core.buildChartRequest(state, id);
+    const selected = tableFlowSelections(id);
+    if (selected.length) {
+      req.flow_selections = Object.fromEntries(selected.map(([ref, item]) => [ref, item.selection]));
+    }
     post("/api/chart", req)
       .then((resp) => (mine === seq[id] ? draw(id, resp) : null))
       .catch((e) => (mine === seq[id] ? draw(id, { error: `通信に失敗しました: ${e.message}` }) : null))
@@ -175,7 +196,7 @@ function renderSettings(id) {
     );
   }
   const refOptions = Object.entries(state.charts)
-    .filter(([cid, rc]) => cid !== id && ["bar", "line", "pareto"].includes(rc.type))
+    .filter(([cid, rc]) => cid !== id && core.referenceAllowed(c, rc))
     .map(([cid, rc]) => [cid, `${cid} ${rc.title || ""}`.trim()]);
   box.appendChild(
     multiSelect("参照", [["", "なし"], ...refOptions], c.ref || [], (refs) =>
@@ -340,7 +361,13 @@ function setNotes(id, resp) {
   for (const n of state.clientNotes[id] || []) box.appendChild(el("div", {}, n));
   for (const n of resp.notes || []) box.appendChild(el("div", {}, n));
   if (resp.error) box.appendChild(el("div", { class: "error" }, resp.error));
-  document.getElementById(`mark-${id}`).textContent = core.markingLabel(state.marks[id]);
+  const mark = document.getElementById(`mark-${id}`);
+  mark.textContent = core.markingLabel(state.marks[id]);
+  for (const [ref, item] of tableFlowSelections(id)) {
+    const clear = el("button", { type: "button", class: "flow-selection-clear" }, "選択解除");
+    clear.addEventListener("click", () => setFlowSelection(ref, null));
+    mark.append(el("span", { class: "table-flow-selection" }, item.label), clear);
+  }
 }
 
 // Plotly のグラフを外す（purge でイベントの登録も外れるので、次に描くときに登録し直す）
@@ -363,8 +390,20 @@ function draw(id, resp) {
   const c = state.charts[id];
   // className を丸ごと書き換えると Plotly の js-plotly-plot も消えるので、種類のクラスだけを付け外しする
   for (const t of Object.keys(TYPE_LABELS)) body.classList.toggle(`chart-${t}`, t === c.type);
+  if (resp.ignored_flow_selections?.length) {
+    const linked = new Set();
+    for (const ref of resp.ignored_flow_selections) {
+      if (!flowSelections.delete(ref)) continue;
+      highlightFlowSelection(ref);
+      for (const table of flowTables(ref)) {
+        if (table !== id) linked.add(table);
+      }
+    }
+    if (linked.size) refresh([...linked]);
+  }
   setNotes(id, resp);
   view[id] = null;
+  flowViews.delete(id);
   if (resp.kind !== "gantt" || resp.empty) disposeGanttHistory(id);
   if (resp.error) {
     showText(body, "chart-error", resp.error);
@@ -399,7 +438,10 @@ function draw(id, resp) {
   if (resp.kind === "category") fig = categoryFigure(id, c, resp);
   else if (resp.kind === "flow") fig = flowFigure(id, c, resp);
   else fig = lineFigure(id, c, resp);
+  const version = seq[id];
   window.Plotly.react(body, fig.data, fig.layout, PLOT_CONFIG).then(() => {
+    if (version !== seq[id]) return;
+    if (fig.flowView) flowViews.set(id, fig.flowView);
     bindEvents(id, body);
     drawn(id);
   });
@@ -1010,17 +1052,18 @@ function categoryFigure(id, c, resp) {
   return { data, layout };
 }
 
+function flowLabel(cat) {
+  const off = cat.offset;
+  const sign = off > 0 ? "+" : off < 0 ? "−" : "";
+  return `${sign}${Math.abs(off)} ${cat.label}`;
+}
+
 function flowFigure(id, c, resp) {
   const cats = resp.categories;
   const xs = cats.map((_, i) => i);
-  view[id] = null; // 前後工程はマーキングできない
   const layout = baseLayout(id, c);
   layout.barmode = "group";
-  const texts = cats.map((cat) => {
-    const off = cat.offset;
-    const sign = off > 0 ? "+" : off < 0 ? "−" : "";
-    return `${sign}${Math.abs(off)} ${cat.label}`;
-  });
+  const texts = cats.map(flowLabel);
   tickAxis(layout, xs, texts);
   const zero = cats.map((cat, i) => (cat.offset === 0 ? i : -1)).filter((i) => i >= 0);
   if (zero.length) {
@@ -1032,7 +1075,70 @@ function flowFigure(id, c, resp) {
     ];
   }
   const data = categoryTraces(id, c, resp, cats, xs, false, texts);
-  return { data, layout };
+  const flowView = c.agg === "count" ? { cats, series: resp.series, traceCount: data.length } : null;
+  return { data, layout, flowView };
+}
+
+function tableFlowSelections(id) {
+  const chart = state.charts[id];
+  if (chart.type !== "table") return [];
+  return (chart.ref || []).flatMap(ref => {
+    const item = flowSelections.get(ref);
+    return item ? [[ref, item]] : [];
+  });
+}
+
+function flowTables(id) {
+  return Object.entries(state.charts).filter(([, chart]) =>
+    chart.type === "table" && core.referenceAllowed(chart, state.charts[id]) &&
+    (chart.ref || []).includes(id)).map(([cid]) => cid);
+}
+
+function sameFlowPoint(selection, cat, series) {
+  return selection?.series === series && selection.offset === cat.offset && selection.value === cat.value;
+}
+
+function highlightFlowSelection(id) {
+  const body = document.getElementById(`body-${id}`);
+  if (!body?.data?.length) return;
+  const selection = flowSelections.get(id)?.selection;
+  if (!selection) {
+    window.Plotly.restyle(body, { "marker.opacity": 1, "marker.line.color": "transparent" });
+    return;
+  }
+  const plotted = flowViews.get(id);
+  if (!plotted) return;
+  const traces = Array.from({ length: plotted.traceCount }, (_, i) => i);
+  const active = cssVar("--text-primary");
+  window.Plotly.restyle(body, {
+    "marker.opacity": traces.map(i => plotted.cats.map(cat =>
+      sameFlowPoint(selection, cat, i) ? 1 : 0.5)),
+    "marker.line.color": traces.map(i => plotted.cats.map(cat =>
+      sameFlowPoint(selection, cat, i) ? active : "transparent")),
+  }, traces);
+}
+
+function setFlowSelection(id, item) {
+  if (item) flowSelections.set(id, item);
+  else flowSelections.delete(id);
+  highlightFlowSelection(id);
+  refresh(flowTables(id));
+}
+
+function clickFlowBar(id, point) {
+  const plotted = flowViews.get(id);
+  const series = point?.curveNumber;
+  const cat = plotted?.cats[point?.x];
+  if (!cat || !plotted.series[series] || !(cat.values[series] > 0) || !flowTables(id).length) return;
+  setTimeout(() => {
+    if (flowViews.get(id) !== plotted || !flowTables(id).length) return;
+    const current = flowSelections.get(id)?.selection;
+    const entry = plotted.series[series];
+    setFlowSelection(id, sameFlowPoint(current, cat, series) ? null : {
+      selection: { offset: cat.offset, value: cat.value, series, series_value: entry.value },
+      label: `${flowLabel(cat)} · ${entry.label}`,
+    });
+  }, 0);
 }
 
 function lineFigure(id, c, resp) {
@@ -1095,7 +1201,7 @@ function drawTable(id, body, c, resp) {
     table.createTBody();
     body.replaceChildren(total, table);
   }
-  const filtered = Object.keys(c.table_filters || {}).length > 0;
+  const filtered = Object.keys(c.table_filters || {}).length > 0 || tableFlowSelections(id).length > 0;
   body.querySelector(".table-total").textContent = (filtered ? "該当行数 " : "総行数 ") + resp.total + "（先頭1,000行まで表示）";
   for (const [i, column] of resp.columns.entries()) {
     const th = table.tHead.rows[0].cells[i];
@@ -1130,6 +1236,10 @@ function bindEvents(id, body) {
   body.dataset.bound = "1";
   body.on("plotly_click", (ev) => {
     const c = state.charts[id];
+    if (c.type === "flow") {
+      clickFlowBar(id, ev.points.find(pt => pt.data.type === "bar"));
+      return;
+    }
     if (!["bar", "pareto"].includes(c.type) || !view[id]) return;
     const p = ev.points.find((pt) => pt.data.type === "bar");
     if (!p) return; // パレート図の累積線のクリックは無視する

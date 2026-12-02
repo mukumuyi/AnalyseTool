@@ -11,6 +11,11 @@ const INT_TYPES = new Set([
 const FLOAT_TYPES = new Set(["FLOAT", "DOUBLE"]);
 const DATETIME_TYPES = new Set(["DATE", "TIMESTAMP"]);
 const MARKABLE = new Set(["bar", "line", "pareto"]);
+
+export function referenceAllowed(chart, source) {
+  return !!source && (MARKABLE.has(source.type) ||
+    (source.type === "flow" && chart.type === "table" && chart.data === source.data));
+}
 export const GANTT_DEFAULT_LANE_LIMIT = 20;
 export const GANTT_DEFAULT_HISTORY_COUNT = 5;
 export const GANTT_ROLES = {
@@ -336,7 +341,7 @@ export function applyOp(state, meta, op) {
           rejected: `参照が循環するため、${id} の参照先を ${refs.join("・")} にできません`,
         };
       }
-      const bad = refs.filter((r) => !s.charts[r] || !MARKABLE.has(s.charts[r].type));
+      const bad = refs.filter((r) => !referenceAllowed(c, s.charts[r]));
       if (bad.length) {
         return { state, rejected: `${bad.join("・")} は参照先にできません（前後工程・テーブル・ガント）` };
       }
@@ -420,14 +425,13 @@ export function applyOp(state, meta, op) {
       break;
     case "setType": {
       const type = op.value;
-      if (!MARKABLE.has(type)) {
-        const by = referencedBy(s.charts, id);
-        if (by.length) {
-          return {
-            state,
-            rejected: `${id} は ${by.join("・")} から参照されているため、${type === "gantt" ? "ガント" : "前後工程・テーブル"}にはできません`,
-          };
-        }
+      const by = referencedBy(s.charts, id).filter(cid =>
+        !referenceAllowed(s.charts[cid], { ...c, type }));
+      if (by.length) {
+        return {
+          state,
+          rejected: `${id} は ${by.join("・")} から参照されているため、${type === "gantt" ? "ガント" : "前後工程・テーブル"}にはできません`,
+        };
       }
       const prevType = c.type;
       c.type = type;
@@ -488,6 +492,15 @@ export function applyOp(state, meta, op) {
     }
     default:
       return { state, rejected: `操作 ${op.type} は使えません` };
+  }
+  if (op.type === "setData" || op.type === "setType") {
+    for (const [cid, chart] of Object.entries(s.charts)) {
+      const bad = (chart.ref || []).find(ref => s.charts[ref]?.type === "flow" &&
+        !referenceAllowed(chart, s.charts[ref]));
+      if (bad) {
+        return { state, rejected: `${cid} の参照 ${bad} を外してから変更してください（前後工程は同じデータの明細表だけ）` };
+      }
+    }
   }
   return { state: s, rejected: null };
 }

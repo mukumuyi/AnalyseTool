@@ -74,6 +74,8 @@ body {
 .panel-title b { font-size: 13px; }
 .panel-title .title { font-weight: 600; }
 .mark-info { color: var(--accent); font-size: 12px; }
+.table-flow-selection, .flow-selection-clear { margin-left: 6px; }
+.flow-selection-clear { font: inherit; cursor: pointer; }
 .settings summary { cursor: pointer; color: var(--text-secondary); font-size: 12px; }
 .settings-body { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: center; padding: 4px 0; font-size: 12px; }
 .settings-body label { display: inline-flex; gap: 4px; align-items: center; }
