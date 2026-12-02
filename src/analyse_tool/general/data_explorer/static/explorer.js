@@ -332,6 +332,7 @@ function baseLayout(id, c) {
   };
 }
 const PLOT_CONFIG = { displayModeBar: false, responsive: true };
+const GANTT_PLOT_CONFIG = { ...PLOT_CONFIG, responsive: false };
 
 function setNotes(id, resp) {
   const box = document.getElementById(`notes-${id}`);
@@ -409,11 +410,21 @@ function ganttTime(value) {
   return Date.parse(value + "Z") + (fraction ? Number("0." + fraction) : 0);
 }
 
-function ganttFigure(id, chart, resp, historyColors = null) {
+function ganttTextMeasure(fontFamily) {
+  const measure = document.createElement("canvas").getContext("2d");
+  measure.font = "12px " + fontFamily;
+  return measure;
+}
+
+function ganttFigure(id, chart, resp, historyStyle = null) {
   const groups = resp.lanes.map(() => []);
   for (const interval of resp.intervals) groups[interval.lane].push(interval);
   const layout = baseLayout(id, chart);
   const colors = seriesColorFn(chart, resp);
+  const historyColors = historyStyle?.colors;
+  const laneTitle = { equipment: "設備", lot: "ロット", mask: "マスク" }[resp.lane];
+  const includeLaneDetail = !historyColors && resp.hover_columns.length > 0 &&
+    !resp.hover_columns.includes(chart.gantt[resp.lane]);
   const traces = new Map();
   const makeTrace = (label, color) => ({
       type: "bar", orientation: "h", name: core.escapeLabel(label),
@@ -433,8 +444,10 @@ function ganttFigure(id, chart, resp, historyColors = null) {
   }
   let other;
   let row = 0;
-  const chartWidth = document.getElementById(`body-${id}`).clientWidth;
-  const timespan = resp.range ? ganttTime(resp.range[1]) - ganttTime(resp.range[0]) : 0;
+  const boundaries = [];
+  const measure = historyStyle && ganttTextMeasure(historyStyle.fontFamily);
+  const pixelsPerMs = historyStyle
+    ? historyStyle.width / (ganttTime(resp.range[1]) - ganttTime(resp.range[0])) : 0;
   const tickvals = groups.map((intervals, lane) => {
     const ends = [];
     // 切り詰め後に開始時刻が同じ区間も、元の着工順のまま段分けする。
@@ -454,15 +467,22 @@ function ganttFigure(id, chart, resp, historyColors = null) {
       const trace = traces.get(key) || (other ??= makeTrace("その他", core.OTHER_SERIES_COLOR));
       const lines = resp.hover_columns.flatMap((name, i) =>
         historyColors && !interval.hover[i] ? [] : [`${name}: ${interval.hover[i]}`]);
+      if (includeLaneDetail) lines.push(`${laneTitle}: ${resp.lanes[lane].label}`);
       trace.ids.push(interval.row_id);
       if (historyColors) {
         const rank = interval.rank == null ? "" : `−${interval.rank}`;
-        const width = (end - start) / timespan * Math.max(0, chartWidth - 120);
-        trace.text.push(rank && width < 60 ? rank : core.escapeLabel(
-          [interval.lot_label, rank].filter(Boolean).join(" ")));
+        const width = (end - start) * pixelsPerMs;
+        const label = rank ? `${interval.lot_label} ${rank}` : interval.lot_label;
+        let text = "";
+        if (width >= 12) {
+          if (width >= measure.measureText(label).width + 8) text = label;
+          else if (rank && width >= measure.measureText(rank).width + 6) text = rank;
+        }
+        trace.text.push(core.escapeLabel(text));
       }
       trace.x.push(Math.max(end - start, 0.001));
-      trace.base.push(start);
+      // Plotly interprets numeric date bases in the browser's timezone.
+      trace.base.push(interval.start);
       trace.y.push(row + slot);
       const fallback = `${resp.lanes[lane].label} ${interval.start}〜${interval.end}`;
       trace.customdata.push(lines.length ? lines.join(" · ") : fallback);
@@ -470,10 +490,16 @@ function ganttFigure(id, chart, resp, historyColors = null) {
     }
     const center = row + (ends.length - 1) / 2;
     row += ends.length;
+    if (lane < groups.length - 1) boundaries.push(row - 0.5);
     return center;
   });
+  layout.margin.l = 92;
   layout.height = 104 + Math.max(5, row) * 24;
   layout.barmode = "overlay";
+  layout.shapes = boundaries.map(y => ({
+    type: "line", xref: "paper", x0: 0, x1: 1, yref: "y", y0: y, y1: y,
+    layer: "below", opacity: 0.5, line: { color: cssVar("--text-primary"), width: 1 },
+  }));
   layout.showlegend = resp.series.length > 0;
   layout.hovermode = "closest";
   layout.dragmode = historyColors ? false : "zoom";
@@ -482,8 +508,9 @@ function ganttFigure(id, chart, resp, historyColors = null) {
   if (historyColors) layout.xaxis.fixedrange = true;
   Object.assign(layout.yaxis, {
     type: "linear", range: [row - 0.5, -0.5], fixedrange: true, tickmode: "array",
+    showgrid: false, zeroline: false,
     tickvals, ticktext: resp.lanes.map(lane => core.escapeLabel(lane.label)),
-    title: { text: { equipment: "設備", lot: "ロット", mask: "マスク" }[resp.lane] },
+    title: { text: laneTitle },
   });
   const data = [...traces.values()].filter(trace => trace.x.length);
   if (other) data.push(other);
@@ -541,6 +568,7 @@ function createGanttView(id, body) {
   const history = {
     id, body, plot, details, panel, legend, status, lower, lowerDetails,
     selected: new Map(), colors: new Map(), intervals: new Map(), revision: 0,
+    rendering: Promise.resolve(),
   };
   ganttHistories.set(id, history);
   return history;
@@ -599,6 +627,12 @@ function selectGanttOrigin(history, interval, additive) {
 }
 
 function queueGanttSync(history) {
+  const range = ganttVisibleRange(history.plot);
+  if (history.requestKey && JSON.stringify(range) !== history.requestRange) {
+    history.requestKey = null;
+    history.revision += 1;
+    history.lower.style.visibility = "hidden";
+  }
   cancelAnimationFrame(history.frame);
   history.frame = requestAnimationFrame(() => {
     if (ganttHistories.get(history.id) !== history || !history.selected.size) return;
@@ -638,21 +672,15 @@ function ganttLegend(history) {
   }
 }
 
-function alignGanttPlots(history) {
-  const { plot, lower, panel } = history;
-  const size = plot._fullLayout?._size;
-  if (panel.hidden || lower.hidden || !size || !lower._fullLayout) return;
+function ganttHistoryAxes({ plot, lower }, labels) {
+  const axis = plot._fullLayout.xaxis;
+  const left = plot.getBoundingClientRect().left + axis._offset - lower.getBoundingClientRect().left;
   const margin = {
-    l: size.l, r: Math.max(0, lower.clientWidth - size.l - size.w),
+    l: left, r: Math.max(0, lower.clientWidth - left - axis._length),
     t: 28, b: 48, autoexpand: false,
   };
-  const labels = history.lowerLabels;
-  const key = JSON.stringify([margin, labels]);
-  if (history.aligned === key && lower.layout.margin.autoexpand === false) return;
-  history.aligned = key;
-  const measure = document.createElement("canvas").getContext("2d");
-  measure.font = "12px " + plot._fullLayout.font.family;
-  const available = Math.max(12, size.l - 35);
+  const measure = ganttTextMeasure(plot._fullLayout.font.family);
+  const available = Math.max(12, left - 35);
   const ticktext = labels.map(label => {
     const letters = [...label];
     if (measure.measureText(label).width <= available) return core.escapeLabel(label);
@@ -661,17 +689,61 @@ function alignGanttPlots(history) {
     }
     return core.escapeLabel(letters.join("") + "…");
   });
-  window.Plotly.relayout(lower, {
-    margin, "xaxis.automargin": false, "yaxis.automargin": false, "yaxis.ticktext": ticktext,
+  return { margin, ticktext, key: JSON.stringify([lower.clientWidth, margin, ticktext]) };
+}
+
+function alignGanttPlots(history) {
+  const { lower, panel } = history;
+  if (panel.hidden || lower.hidden || lower.style.visibility === "hidden" || !lower._fullLayout) return;
+  history.rendering = history.rendering.then(async () => {
+    if (panel.hidden || lower.hidden || lower.style.visibility === "hidden") return;
+    const { margin, ticktext, key } = ganttHistoryAxes(history, history.lowerLabels);
+    if (history.aligned === key) return;
+    await window.Plotly.relayout(lower, { autosize: true, margin, "yaxis.ticktext": ticktext });
+    history.aligned = key;
+  }).catch(error => {
+    console.error(error);
   });
 }
 
 function hideGanttResult(history) {
-  if (history.lower._fullLayout) {
-    window.Plotly.purge(history.lower);
-    history.lower.dataset.bound = "";
+  const { lower } = history;
+  lower.hidden = history.lowerDetails.hidden = true;
+  history.aligned = null;
+  history.rendering = history.rendering.then(() => {
+    if (!lower.hidden || !lower._fullLayout) return;
+    window.Plotly.purge(lower);
+    lower.classList.remove("js-plotly-plot");
+    lower.dataset.bound = "";
+  });
+}
+
+async function renderGanttHistory(history, response, current) {
+  const { lower, lowerDetails, id, colors, status } = history;
+  if (!current()) return;
+  lower.hidden = false;
+  const labels = response.lanes.map(lane => lane.label);
+  const { margin, ticktext, key } = ganttHistoryAxes(history, labels);
+  const figure = ganttFigure(id, state.charts[id], response, {
+    colors, width: lower.clientWidth - margin.l - margin.r,
+    fontFamily: history.plot._fullLayout.font.family,
+  });
+  figure.layout.margin = margin;
+  figure.layout.xaxis.automargin = false;
+  Object.assign(figure.layout.yaxis, { automargin: false, ticktext });
+  const alreadyBound = lower.dataset.bound === "1";
+  await window.Plotly.react(lower, figure.data, figure.layout, GANTT_PLOT_CONFIG);
+  if (!alreadyBound) {
+    const bind = () => bindGanttPoints(lower, value => showGanttDetails(lowerDetails, value));
+    lower.dataset.bound = "1";
+    lower.on("plotly_afterplot", bind);
+    bind();
   }
-  history.lower.hidden = history.lowerDetails.hidden = true;
+  if (!current()) return;
+  history.lowerLabels = labels;
+  history.aligned = key;
+  lower.style.visibility = "";
+  status.textContent = "";
 }
 
 function refreshGanttHistory(history) {
@@ -686,18 +758,19 @@ function refreshGanttHistory(history) {
     history.requestKey = null;
     history.revision += 1;
     hideGanttResult(history);
-    history.aligned = null;
     return;
   }
   const key = JSON.stringify([origins, range, ganttHistoryCount(id)]);
   if (key === history.requestKey) return;
   history.requestKey = key;
+  history.requestRange = JSON.stringify(range);
   const revision = ++history.revision;
   const current = () => ganttHistories.get(id) === history && revision === history.revision;
   const request = { ...core.buildChartRequest(state, id), history: { origins, range } };
   ganttLegend(history);
   status.textContent = "読み込み中…";
   history.lowerDetails.hidden = true;
+  lower.style.visibility = "hidden";
   window.__explorerPending += 1;
   post("/api/chart", request).then(async response => {
     if (!current()) return;
@@ -707,19 +780,13 @@ function refreshGanttHistory(history) {
       status.textContent = "表示期間内に対象作業がありません";
       return;
     }
-    lower.hidden = false;
-    history.lowerLabels = response.lanes.map(lane => lane.label);
-    const figure = ganttFigure(id, state.charts[id], response, history.colors);
-    await window.Plotly.react(lower, figure.data, figure.layout, PLOT_CONFIG);
+    const render = history.rendering.then(() => renderGanttHistory(history, response, current));
+    // Keep the queue usable after failure. Await the original promise to display the error.
+    history.rendering = render.catch(() => {});
+    await render;
     if (!current()) return;
-    status.textContent = "";
-    const bind = () => bindGanttPoints(lower, value => showGanttDetails(history.lowerDetails, value));
-    if (lower.dataset.bound !== "1") {
-      lower.dataset.bound = "1";
-      lower.on("plotly_afterplot", bind);
-    }
-    bind();
     alignGanttPlots(history);
+    await history.rendering;
   }).catch(error => {
     if (!current()) return;
     history.requestKey = null;
@@ -750,7 +817,7 @@ function drawGantt(id, body, chart, resp) {
   const showDetails = value => showGanttDetails(details, value);
   const figure = ganttFigure(id, chart, resp);
   plot.ganttFigure = figure;
-  window.Plotly.react(plot, figure.data, figure.layout, { ...PLOT_CONFIG, doubleClick: false }).then(() => {
+  window.Plotly.react(plot, figure.data, figure.layout, { ...GANTT_PLOT_CONFIG, doubleClick: false }).then(() => {
     if (plot.ganttFigure !== figure || !plot.isConnected) return;
     if (plot.dataset.bound !== "1") {
       plot.dataset.bound = "1";
@@ -1145,10 +1212,9 @@ async function init() {
       if (!plot?.layout) continue;
       const id = target.closest(".panel").dataset.chart;
       const chart = state.charts[id];
-      const history = ganttHistories.get(id);
-      if (history) alignGanttPlots(history);
       const legend = chartLegend(chart, contentRect.width);
-      if (legend.orientation !== plot.layout.legend.orientation) {
+      const widthChanged = chart.type === "gantt" && plot.clientWidth !== plot._fullLayout?.width;
+      if (widthChanged || legend.orientation !== plot.layout.legend.orientation) {
         window.Plotly.relayout(plot, { legend, autosize: true });
       }
     }
