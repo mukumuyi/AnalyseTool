@@ -462,18 +462,13 @@ def _check_charts(
                     errors.append(
                         f"グラフ {cid}: 項目 ref のグラフ {r} が見つかりません"
                     )
-                elif (
-                    isinstance(target, dict)
-                    and target.get("type") not in MARKABLE_TYPES
-                ):
-                    errors.append(
-                        _bad(
-                            cid,
-                            "ref",
-                            ref,
-                            f"参照先 {r} は前後工程・テーブル・ガントにはできません",
-                        )
+                elif isinstance(target, dict) and not reference_allowed(c, target):
+                    reason = (
+                        f"参照先 {r} の前後工程は同じデータのテーブルから参照してください"
+                        if target.get("type") == "flow"
+                        else f"参照先 {r} はテーブル・ガントにはできません"
                     )
+                    errors.append(_bad(cid, "ref", ref, reason))
         if "sort" in c and c["sort"] not in SORTS:
             errors.append(_bad(cid, "sort", c["sort"], "value・name・absdiff のどれか"))
         if "top_n" in c and not (_is_int(c["top_n"]) and c["top_n"] >= 1):
@@ -559,6 +554,35 @@ def _check_layout(layout: list[Any], charts: dict[str, Any], errors: list[str]) 
             errors.append(f"グラフ {cid} が layout に載っていません")
         elif n > 1:
             errors.append(f"グラフ {cid} が layout に {n} 回載っています")
+
+
+def reference_allowed(chart: dict[str, Any], source: dict[str, Any]) -> bool:
+    return source.get("type") in MARKABLE_TYPES or (
+        source.get("type") == "flow"
+        and chart.get("type") == "table"
+        and chart.get("data") == source.get("data")
+    )
+
+
+def flow_reference_errors(
+    cid: str, chart: dict[str, Any], charts: dict[str, Any]
+) -> list[str]:
+    """前後工程への参照は、同じデータを使うテーブルに限定する。"""
+    refs = chart.get("ref")
+    if not isinstance(refs, list) or not _is_str_list(refs):
+        return []
+    errors = []
+    for ref in refs:
+        source = charts.get(ref)
+        if (
+            isinstance(source, dict)
+            and source.get("type") == "flow"
+            and not reference_allowed(chart, source)
+        ):
+            errors.append(
+                f"グラフ {cid}: 項目 ref の前後工程 {ref} は同じデータのテーブルから参照してください"
+            )
+    return errors
 
 
 def _check_marks(marks: Any, charts: dict[str, Any], errors: list[str]) -> None:
@@ -791,6 +815,7 @@ def merge_state(
             else None
         )
         errors = chart_display_errors(cid, target, available)
+        errors.extend(flow_reference_errors(cid, target, out["charts"]))
         if target.get("type") == "gantt":
             types = (
                 dataset_types.get(target.get("data"), {})

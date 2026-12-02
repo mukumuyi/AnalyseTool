@@ -26,7 +26,9 @@ from analyse_tool.general.data_explorer.config import (
     MARKABLE_TYPES,
     chart_display_errors,
     find_cycle,
+    flow_reference_errors,
     gantt_errors,
+    reference_allowed,
     with_defaults,
 )
 from analyse_tool.general.data_explorer.process import COLOR_LIMIT, Dataset
@@ -235,6 +237,16 @@ class Condition:
     end: str | None = None
 
 
+@dataclass(frozen=True)
+class SequenceFlowRows:
+    base: str
+    base_params: list[Any]
+    targets: str
+    target_params: list[Any]
+    neighbors: str
+    neighbor_params: list[Any]
+
+
 def values_condition_sql(
     column: str, type_name: str, values: list[Any], alias: str = ""
 ) -> tuple[str, list[Any]]:
@@ -397,6 +409,12 @@ class _Query:
             self.charts[cid] = with_defaults(c, cols)
         marks = request.get("marks") or {}
         self.marks: dict[str, Any] = marks if isinstance(marks, dict) else {}
+        selections = request.get("flow_selections")
+        self.flow_selections: dict[str, Any] = (
+            selections if isinstance(selections, dict) else {}
+        )
+        self.table_flow_filters: dict[str, tuple[str, list[Any]]] = {}
+        self.ignored_flow_selections: list[str] = []
         self._err_memo: dict[str, str | None] = {}
 
     # --- 設定の参照 ---------------------------------------------------------
@@ -439,6 +457,8 @@ class _Query:
         while queue:
             r = queue.pop(0)
             if r in seen or r not in self.charts:
+                continue
+            if cid == self.cid and r in self.table_flow_filters:
                 continue
             seen.add(r)
             out.append(r)
@@ -559,7 +579,9 @@ class _Query:
         ctype = c.get("type")
         if ctype not in CHART_TYPES:
             raise ChartError(f"グラフ {cid}: 種類 {ctype} は使えません")
-        errors = chart_display_errors(cid, c)
+        errors = chart_display_errors(cid, c) + flow_reference_errors(
+            cid, c, self.charts
+        )
         if errors:
             raise ChartError("\n".join(errors))
         d = self.dataset(cid)
@@ -586,6 +608,7 @@ class _Query:
         if ctype == "table":
             for name in c.get("columns") or []:
                 self.column_type(cid, name, "columns")
+            self.table_flow_filters = self.flow_table_filters(cid)
         # 優先順位 1: error
         err = self.chart_error(cid)
         if err:
@@ -600,19 +623,21 @@ class _Query:
         # 優先順位 2: データが0行
         if d.rows == 0:
             if ctype == "flow" and d.flow_columns and c.get("agg") == "count":
-                return self.run_flow()
+                return self.run_flow(cid)
             out: dict[str, Any] = {"kind": kind, "empty": True, "notes": []}
             if ctype == "table":
                 out.update(
                     {"columns": list(c.get("columns") or []), "rows": [], "total": 0}
                 )
+                if self.ignored_flow_selections:
+                    out["ignored_flow_selections"] = self.ignored_flow_selections
             return out
         if ctype in ("bar", "pareto"):
             return self.run_category()
         if ctype == "line":
             return self.run_line()
         if ctype == "flow":
-            return self.run_flow()
+            return self.run_flow(cid)
         return self.run_table()
 
     # --- 色分け・差 ---------------------------------------------------------
@@ -680,9 +705,8 @@ class _Query:
         return [{"value": to_json_value(v), "label": label_of(v)} for v in series]
 
     def values_by_series(
-        self, vals: list[dict[str, Any]], series: list[Any], color: str | None
+        self, vals: list[dict[str, Any]], series: list[Any], color: str | None, agg: str
     ) -> list[Any]:
-        agg = self.charts[self.cid].get("agg", "count")
         missing = None if agg == "mean" else 0
         if color is None:
             v = vals[0]["v"] if vals else missing
@@ -793,7 +817,7 @@ class _Query:
                 {
                     "value": to_json_value(xv),
                     "label": label_of(xv),
-                    "values": self.values_by_series(vals, series, color),
+                    "values": self.values_by_series(vals, series, color, agg),
                     "diff": to_json_number(dv) if diff_on else None,
                 }
             )
@@ -897,7 +921,7 @@ class _Query:
         if ncat > LINE_CATEGORY_LIMIT:
             notes.append(f"先頭{LINE_CATEGORY_LIMIT:,}カテゴリまで表示（全 {ncat}）")
         out["x"] = [to_json_value(r[0]) for r in rows]
-        per_cat = [self.values_by_series(r[1], series, color) for r in rows]
+        per_cat = [self.values_by_series(r[1], series, color, c["agg"]) for r in rows]
         for i, sj in enumerate(out["series"]):
             sj["y"] = [vals[i] for vals in per_cat]
         out["empty"] = False
@@ -926,19 +950,9 @@ class _Query:
                 out.append(dv)
         return out
 
-    def run_flow(self) -> dict[str, Any]:
-        cid = self.cid
+    def flow_base_values(self, cid: str) -> list[Any]:
         c = self.charts[cid]
-        d = self.dataset(cid)
         x = c["x"]
-        xt = d.types[x]
-        flow_columns = d.flow_columns if c.get("agg") == "count" else None
-        if flow_columns is not None:
-            steps = c["steps"]
-            if type(steps) is not int or not 1 <= steps <= 20:
-                raise ChartError(
-                    f"グラフ {cid}: 項目 steps は1〜20の整数を指定してください"
-                )
         base_vals: list[Any] = []
         seen: set[tuple[bool, str]] = set()
         for r in c.get("ref") or []:
@@ -954,7 +968,22 @@ class _Query:
                     base_vals.append(v)
         # ブラウザから来た値は JSON を通って型が変わる（DOUBLE の 10.0 が 10 になる）ので、
         # DB から来る工程の値と突き合わせる前に、列の正規化後の型へ戻す
-        base_vals = self.to_db_values(base_vals, xt)
+        return self.to_db_values(base_vals, self.dataset(cid).types[x])
+
+    def run_flow(self, cid: str, base_vals: list[Any] | None = None) -> dict[str, Any]:
+        c = self.charts[cid]
+        d = self.dataset(cid)
+        x = c["x"]
+        xt = d.types[x]
+        flow_columns = d.flow_columns if c.get("agg") == "count" else None
+        if flow_columns is not None:
+            steps = c["steps"]
+            if type(steps) is not int or not 1 <= steps <= 20:
+                raise ChartError(
+                    f"グラフ {cid}: 項目 steps は1〜20の整数を指定してください"
+                )
+        if base_vals is None:
+            base_vals = self.flow_base_values(cid)
         if not base_vals:
             return {
                 "kind": "flow",
@@ -968,7 +997,7 @@ class _Query:
                 "notes": [],
             }
         if flow_columns is not None:
-            return self.run_sequence_flow(base_vals, *flow_columns)
+            return self.run_sequence_flow(cid, base_vals, *flow_columns)
         color, series, notes = self.color_setup(cid)
         selectable, diff_on, m, s = self.diff_setup(cid, color, series, notes)
         diff_on = diff_on and selectable
@@ -1045,7 +1074,7 @@ class _Query:
         cats = []
         for step, off, _n in shown:
             vals = self.values_by_series(
-                vals_by_step.get(_vkey(step), []), series, color
+                vals_by_step.get(_vkey(step), []), series, color, agg
             )
             diff = None
             if diff_on:
@@ -1067,35 +1096,27 @@ class _Query:
         out.update({"empty": False, "categories": cats, "omitted_steps": omitted})
         return out
 
-    def run_sequence_flow(
-        self, base_vals: list[Any], product: str, sequence: str
-    ) -> dict[str, Any]:
-        cid = self.cid
+    def sequence_flow_rows(
+        self,
+        cid: str,
+        base_vals: list[Any],
+        product: str,
+        sequence: str,
+        color: str | None,
+        offset: int | None = None,
+    ) -> SequenceFlowRows:
         c = self.charts[cid]
         d = self.dataset(cid)
-        if d.rows == 0:
-            return {
-                "kind": "flow",
-                "empty": True,
-                "categories": [],
-                "notes": [],
-                "omitted_steps": 0,
-            }
-
         types = d.types
         x = c["x"]
-        xt = types[x]
-        steps = c["steps"]
-        color, series, notes = self.color_setup(cid)
-        selectable, diff_on, m, s = self.diff_setup(cid, color, series, notes)
         conds = self.active_conditions(cid)
         base_where, base_params = self.where(conds, cid, "h")
-        work_where, work_params = values_condition_sql(x, xt, base_vals, "h")
+        work_where, work_params = values_condition_sql(x, types[x], base_vals, "h")
         neighbor_where, neighbor_params = self.where(
             [cd for cd in conds if cd.kind == "range" or cd.column == product], cid, "h"
         )
-        work_expr = col.normalized_expr("h." + col.quote_ident(x), xt)
-        if col.is_text(xt):
+        work_expr = col.normalized_expr("h." + col.quote_ident(x), types[x])
+        if col.is_text(types[x]):
             work_expr = f'({work_expr}) COLLATE "binary"'
         # 両側に同じ単一製品の条件がある場合、結合キーから製品列を省ける。
         single_product = any(
@@ -1118,35 +1139,70 @@ class _Query:
             if color is not None
             else "NULL"
         )
+        row_id = (
+            f", h.{col.quote_ident(d.input_order)} AS flow_row_id"
+            if offset is not None and d.input_order is not None
+            else ""
+        )
+        offsets_sql = (
+            "SELECT unnest(range(-?::BIGINT, ?::BIGINT + 1)) AS delta"
+            if offset is None
+            else "SELECT ?::BIGINT AS delta"
+        )
+        return SequenceFlowRows(
+            base=f"""
+                SELECT h.__lot AS lot, {product_expr} AS product, {sequence_expr} AS seq,
+                       {work_expr} AS step, {color_expr} AS series {row_id}
+                FROM {d.table} AS h WHERE ({base_where}) AND {work_where}
+            """,
+            base_params=[*base_params, *work_params],
+            targets=f"""
+                SELECT b.lot, b.product, o.delta,
+                       CASE WHEN o.delta > 0 THEN TRY(b.seq + CAST(o.delta AS {sequence_type}))
+                            ELSE TRY(b.seq - CAST(-o.delta AS {sequence_type})) END AS seq
+                FROM (SELECT DISTINCT lot, product, seq FROM base WHERE lot IS NOT NULL) AS b
+                CROSS JOIN ({offsets_sql}) AS o WHERE o.delta <> 0
+            """,
+            target_params=[c["steps"], c["steps"]] if offset is None else [offset],
+            neighbors=f"""
+                SELECT t.delta, {work_expr} AS step, {color_expr} AS series {row_id}
+                FROM targets AS t JOIN {d.table} AS h
+                  ON h.__lot = t.lot AND {sequence_expr} = t.seq {product_join}
+                WHERE {neighbor_where}
+            """,
+            neighbor_params=neighbor_params,
+        )
+
+    def run_sequence_flow(
+        self, cid: str, base_vals: list[Any], product: str, sequence: str
+    ) -> dict[str, Any]:
+        d = self.dataset(cid)
+        if d.rows == 0:
+            return {
+                "kind": "flow",
+                "empty": True,
+                "categories": [],
+                "notes": [],
+                "omitted_steps": 0,
+            }
+        xt = d.types[self.charts[cid]["x"]]
+        color, series, notes = self.color_setup(cid)
+        selectable, diff_on, m, s = self.diff_setup(cid, color, series, notes)
+        scope = self.sequence_flow_rows(cid, base_vals, product, sequence, color)
         name_order = col.name_order_sql(
             'step COLLATE "binary"' if col.is_text(xt) else "step", xt
         )
         rows = self.cur.execute(
             f"""
-            WITH base AS MATERIALIZED (
-                SELECT h.__lot AS lot, {product_expr} AS product, {sequence_expr} AS seq,
-                       {work_expr} AS step, {color_expr} AS series
-                FROM {d.table} AS h
-                WHERE ({base_where}) AND {work_where}
-            ), base_keys AS (
-                SELECT DISTINCT b.lot, b.product, b.seq FROM base AS b WHERE b.lot IS NOT NULL
-            ), offsets AS (
-                SELECT unnest(range(-?::BIGINT, ?::BIGINT + 1)) AS delta
-            ), targets AS (
-                SELECT b.lot, b.product, o.delta,
-                       CASE WHEN o.delta > 0 THEN TRY(b.seq + CAST(o.delta AS {sequence_type}))
-                            ELSE TRY(b.seq - CAST(-o.delta AS {sequence_type})) END AS seq
-                FROM base_keys AS b CROSS JOIN offsets AS o
-                WHERE o.delta <> 0
-            ), counts AS (
+            WITH base AS MATERIALIZED ({scope.base}),
+            targets AS ({scope.targets}),
+            neighbors AS ({scope.neighbors}),
+            counts AS (
                 SELECT 0 AS delta, b.step, b.series, count(*) AS n,
                        count(*) FILTER (WHERE b.lot IS NULL) AS untraceable
                 FROM base AS b GROUP BY b.step, b.series
                 UNION ALL
-                SELECT t.delta, {work_expr}, {color_expr}, count(*), 0
-                FROM targets AS t JOIN {d.table} AS h
-                  ON h.__lot = t.lot AND {sequence_expr} = t.seq {product_join}
-                WHERE {neighbor_where}
+                SELECT delta, step, series, count(*), 0 FROM neighbors
                 GROUP BY 1, 2, 3
             ), categories AS (
                 SELECT delta, step, list(struct_pack(c := series, v := n)) AS values_by_series,
@@ -1164,11 +1220,9 @@ class _Query:
             FROM ranked WHERE delta = 0 OR pos <= ? ORDER BY delta, {name_order}
             """,
             [
-                *base_params,
-                *work_params,
-                steps,
-                steps,
-                *neighbor_params,
+                *scope.base_params,
+                *scope.target_params,
+                *scope.neighbor_params,
                 FLOW_STEP_LIMIT,
                 FLOW_STEP_LIMIT,
             ],
@@ -1183,7 +1237,7 @@ class _Query:
         diff_indices = (series.index(m), series.index(s)) if diff_on else None
         categories = []
         for offset, work, counts, _, _ in rows:
-            values = self.values_by_series(counts, series, color)
+            values = self.values_by_series(counts, series, color, "count")
             diff = (
                 values[diff_indices[0]] - values[diff_indices[1]]
                 if diff_indices
@@ -1631,6 +1685,126 @@ class _Query:
 
     # --- テーブル -------------------------------------------------------------
 
+    def flow_table_filters(self, cid: str) -> dict[str, tuple[str, list[Any]]]:
+        table = self.charts[cid]
+        filters: dict[str, tuple[str, list[Any]]] = {}
+        for source_id in table["ref"]:
+            source = self.charts.get(source_id)
+            selection = self.flow_selections.get(source_id)
+            if (
+                source is None
+                or source.get("type") != "flow"
+                or not reference_allowed(table, source)
+                or source_id not in self.flow_selections
+            ):
+                continue
+            rows = (
+                self.selected_flow_rows(source_id, selection)
+                if isinstance(selection, dict)
+                else None
+            )
+            if rows is None:
+                self.ignored_flow_selections.append(source_id)
+            else:
+                filters[source_id] = rows
+        return filters
+
+    def selected_flow_rows(
+        self, cid: str, selection: dict[str, Any]
+    ) -> tuple[str, list[Any]] | None:
+        c = self.charts[cid]
+        d = self.dataset(cid)
+        x, steps = c.get("x"), c.get("steps")
+        offset, index = selection.get("offset"), selection.get("series")
+        if (
+            c.get("agg") != "count"
+            or not d.has_steps
+            or d.input_order is None
+            or not isinstance(x, str)
+            or x not in d.types
+            or not col.is_allowed(d.types[x])
+            or type(steps) is not int
+            or not 1 <= steps <= 20
+            or type(offset) is not int
+            or not -steps <= offset <= steps
+            or "value" not in selection
+            or isinstance(selection["value"], (list, dict))
+            or self.chart_error(cid) is not None
+        ):
+            return None
+        xt = d.types[x]
+        values = self.to_db_values([selection["value"]], xt)
+        bases = self.flow_base_values(cid)
+        if not values or not bases:
+            return None
+        try:
+            color, series, _ = self.color_setup(cid)
+        except ChartError:
+            return None
+        if "series_value" in selection:
+            value = selection["series_value"]
+            if isinstance(value, (dict, list)):
+                return None
+            if color is None:
+                index = 0 if value is None else -1
+            else:
+                ct = d.types[color]
+                key = _match_key(value, ct)
+                index = next(
+                    (
+                        i
+                        for i, member in enumerate(series)
+                        if _match_key(member, ct) == key
+                    ),
+                    -1,
+                )
+        if type(index) is not int or not 0 <= index < len(series):
+            return None
+        # 件数が正でも、現在の位置や表示上限により描画されない工程は選べない。
+        current = self.run_flow(cid, bases)
+        key = _match_key(values[0], xt)
+        if not any(
+            cat["offset"] == offset
+            and _match_key(cat["value"], xt) == key
+            and cat["values"][index] > 0
+            for cat in current.get("categories", [])
+        ):
+            return None
+
+        if d.flow_columns is None:
+            ranges = [
+                cond for cond in self.active_conditions(cid) if cond.kind == "range"
+            ]
+            range_sql, range_params = self.where(ranges, cid, "h")
+            step_sql, step_params = values_condition_sql(x, xt, values, "h")
+            color_sql, color_params = (
+                values_condition_sql(color, d.types[color], [series[index]], "h")
+                if color is not None
+                else ("TRUE", [])
+            )
+            return (
+                (
+                    f"SELECT h.{col.quote_ident(d.input_order)} FROM {d.table} AS h "
+                    f"WHERE ({range_sql}) AND {step_sql} AND {color_sql}"
+                ),
+                [*range_params, *step_params, *color_params],
+            )
+
+        scope = self.sequence_flow_rows(cid, bases, *d.flow_columns, color, offset)
+        ctes = f"WITH base AS MATERIALIZED ({scope.base})"
+        source = "base"
+        params = [*scope.base_params]
+        if offset:
+            ctes += f", targets AS ({scope.targets}), neighbors AS ({scope.neighbors})"
+            source = "neighbors"
+            params.extend([*scope.target_params, *scope.neighbor_params])
+        where = f"step IS NOT DISTINCT FROM CAST(? AS {col.normalized_type(xt)})"
+        params.append(_param(values[0]))
+        if color is not None:
+            where += f" AND series IS NOT DISTINCT FROM CAST(? AS {col.normalized_type(d.types[color])})"
+            params.append(_param(series[index]))
+        return f"{ctes} SELECT flow_row_id FROM {source} WHERE {where}", params
+
     def run_table(self) -> dict[str, Any]:
         cid = self.cid
         c = self.charts[cid]
@@ -1638,6 +1812,11 @@ class _Query:
         columns = list(c.get("columns") or [])
         conds = self.active_conditions(cid)
         wsql, wparams = self.where(conds, cid)
+        if self.table_flow_filters and d.input_order is not None:
+            row_id = col.quote_ident(d.input_order)
+            for sql, params in self.table_flow_filters.values():
+                wsql += f" AND {row_id} IN ({sql})"
+                wparams.extend(params)
         for name, text in c["table_filters"].items():
             if not text:
                 continue
@@ -1663,15 +1842,22 @@ class _Query:
                 ref = f"CAST({ref} AS VARCHAR)"
             direction = "DESC" if sort["direction"] == "desc" else "ASC"
             order = f"{ref} {direction} NULLS LAST, {order}"
-        total_row = self.cur.execute(
-            f"SELECT count(*) FROM {d.table} WHERE {wsql}", wparams
-        ).fetchone()
-        total = int(total_row[0]) if total_row else 0
-        rows = self.cur.execute(
-            f"SELECT {qcols} FROM {d.table} WHERE {wsql} ORDER BY {order} LIMIT ?",
-            [*wparams, TABLE_ROW_LIMIT],
-        ).fetchall()
-        return {
+        tail = f"FROM {d.table} WHERE {wsql} ORDER BY {order} LIMIT ?"
+        if self.table_flow_filters:
+            counted = self.cur.execute(
+                f"SELECT count(*) OVER (), {qcols} {tail}", [*wparams, TABLE_ROW_LIMIT]
+            ).fetchall()
+            total = int(counted[0][0]) if counted else 0
+            rows = [row[1:] for row in counted]
+        else:
+            total_row = self.cur.execute(
+                f"SELECT count(*) FROM {d.table} WHERE {wsql}", wparams
+            ).fetchone()
+            total = int(total_row[0]) if total_row else 0
+            rows = self.cur.execute(
+                f"SELECT {qcols} {tail}", [*wparams, TABLE_ROW_LIMIT]
+            ).fetchall()
+        out = {
             "kind": "table",
             "columns": columns,
             "rows": [[display_value(v) for v in row] for row in rows],
@@ -1679,6 +1865,9 @@ class _Query:
             "empty": total == 0,
             "notes": [],
         }
+        if self.ignored_flow_selections:
+            out["ignored_flow_selections"] = self.ignored_flow_selections
+        return out
 
 
 def _param(v: Any) -> Any:
