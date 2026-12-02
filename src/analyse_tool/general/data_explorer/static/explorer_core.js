@@ -12,8 +12,10 @@ const FLOAT_TYPES = new Set(["FLOAT", "DOUBLE"]);
 const DATETIME_TYPES = new Set(["DATE", "TIMESTAMP"]);
 const MARKABLE = new Set(["bar", "line", "pareto"]);
 export const GANTT_DEFAULT_LANE_LIMIT = 20;
+export const GANTT_DEFAULT_HISTORY_COUNT = 5;
 export const GANTT_ROLES = {
   start: "開始日時", end: "終了日時", equipment: "設備列", lot: "ロット列", operation: "工程列", mask: "マスク列",
+  history_sequence: "履歴の作業順列", history_source: "履歴の出所列",
 };
 const GANTT_DEFAULT_COLUMNS = {
   start: "start_time", end: "end_time", equipment: "equipment", lot: "lot", operation: "operation", mask: "mask",
@@ -26,6 +28,9 @@ function ganttForData(meta, chart) {
     if (!names.includes(gantt[role]) && names.includes(name) && (role !== "mask" || !gantt.mask)) {
       gantt[role] = name;
     }
+  }
+  for (const role of ["history_sequence", "history_source"]) {
+    if (gantt[role] && !names.includes(gantt[role])) delete gantt[role];
   }
   if (Array.isArray(gantt.hover_columns)) {
     gantt.hover_columns = gantt.hover_columns.filter(name => names.includes(name) || name === gantt.mask);
@@ -391,6 +396,11 @@ export function applyOp(state, meta, op) {
         return { state, rejected: "この表示単位は選べません" };
       }
       c.gantt.lane = op.value;
+      break;
+    case "setGanttHistoryCount":
+      if (c.type === "gantt" && Number.isSafeInteger(op.value) && op.value >= 1) {
+        c.gantt.history_count = op.value;
+      }
       break;
     case "setGanttLaneLimit":
       if (c.type === "gantt" && Number.isSafeInteger(op.value) && op.value >= 1) {

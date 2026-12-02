@@ -24,6 +24,7 @@ MARKABLE_TYPES = ("bar", "line", "pareto")
 GANTT_COLUMNS = ("start", "end", "equipment", "lot", "operation")
 GANTT_LANES = ("equipment", "lot", "mask")
 GANTT_DEFAULT_LANE_LIMIT = 20
+GANTT_DEFAULT_HISTORY_COUNT = 5
 SORTS = ("value", "name", "absdiff")
 AGGS = ("count", "sum", "mean")
 # 画面で扱う項目（保存で状態どおりに置き換える項目。design.md「保存（P2）の書き戻し」）
@@ -373,6 +374,18 @@ def gantt_errors(
     limit = gantt.get("lane_limit", GANTT_DEFAULT_LANE_LIMIT)
     if not _is_int(limit) or not 1 <= limit <= 2**53 - 1:
         errors.append(_bad(cid, "gantt.lane_limit", limit, "1以上の安全な整数"))
+    count = gantt.get("history_count", GANTT_DEFAULT_HISTORY_COUNT)
+    if type(count) not in (int, float) or not 1 <= count <= 2**53 - 1 or count % 1:
+        errors.append(_bad(cid, "gantt.history_count", count, "1以上の安全な整数"))
+    for key in ("history_source", "history_sequence"):
+        if key in gantt:
+            value = gantt[key]
+            if not isinstance(value, str) or not value:
+                errors.append(_bad(cid, f"gantt.{key}", value, "列名の文字列"))
+            elif types is not None and (
+                value not in types or not col.is_allowed(types[value])
+            ):
+                errors.append(_bad(cid, f"gantt.{key}", value, "利用できる列名"))
     if "hover_columns" in gantt:
         hover = gantt["hover_columns"]
         if not _is_str_list(hover) or not all(hover):
