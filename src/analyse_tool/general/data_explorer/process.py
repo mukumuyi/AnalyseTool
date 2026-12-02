@@ -25,6 +25,7 @@ _TIMESTAMP_VARIANTS = (
     "TIMESTAMP WITH TIME ZONE",
 )
 COLOR_LIMIT = 20
+INPUT_ORDER = "__input_order"
 
 
 @dataclass
@@ -38,6 +39,9 @@ class Dataset:
     has_steps: bool = False  # __lot・__pos を持つか
     color_values: dict[str, dict[str, Any]] = field(default_factory=dict)
     flow_columns: tuple[str, str] | None = None  # (製品列, 作業順列)
+    source_column: str | None = None
+    input_order: str | None = None
+    sequence_column: str | None = None
 
     @property
     def types(self) -> dict[str, str]:
@@ -169,7 +173,12 @@ def _load_base(
         raw = f"raw_{tables[name]}"
         try:
             projection = _select_list(columns, set(selected))
-            rows = load_parquet_table(con, raw, str(path), projection)
+            rows = load_parquet_table(
+                con,
+                raw,
+                str(path),
+                f"{projection}, row_number() OVER () AS {INPUT_ORDER}",
+            )
         except duckdb.Error as e:
             errors.append(f"データ {name}: ファイル {path} を読めません: {e}")
             continue
@@ -199,7 +208,10 @@ def _build_union(
     """
     union: dict[str, str] = ds["union"]
     source = ds["source_column"]
-    described = {src: _describe(con, tables[src]) for src in union}
+    described = {
+        src: [(c, t) for c, t in _describe(con, tables[src]) if c != INPUT_ORDER]
+        for src in union
+    }
     ok = True
     for src, cols in described.items():
         if source in {c for c, _ in cols}:
@@ -236,11 +248,17 @@ def _build_union(
         return None
     col_list = ", ".join(col.quote_ident(c) for c, _ in described[first])
     selects = [
-        f"SELECT {col.quote_literal(label)} AS {col.quote_ident(source)}, {col_list} FROM {tables[src]}"
-        for src, label in union.items()
+        f"SELECT {col.quote_literal(label)} AS {col.quote_ident(source)}, {col_list}, "
+        f"{i} AS __union_part, {INPUT_ORDER} FROM {tables[src]}"
+        for i, (src, label) in enumerate(union.items())
     ]
     raw = raw_name
-    con.execute(f"CREATE TABLE {raw} AS " + " UNION ALL ".join(selects))
+    union_sql = " UNION ALL ".join(selects)
+    con.execute(
+        f"CREATE TABLE {raw} AS SELECT * EXCLUDE (__union_part, {INPUT_ORDER}), "
+        f"row_number() OVER (ORDER BY __union_part, {INPUT_ORDER}) AS {INPUT_ORDER} "
+        f"FROM ({union_sql})"
+    )
     return raw
 
 
@@ -249,7 +267,9 @@ def _add_step_columns(
 ) -> None:
     """前後工程用の隠し列 `__lot`（ロットの整数キー）と `__pos`（ロット内の連番）を足す。"""
     cols = [c for c, _ in _describe(con, table)]
-    rest = [c for c in cols if c not in partition and c not in order]
+    rest = [
+        c for c in cols if c not in partition and c not in order and c != INPUT_ORDER
+    ]
     keys = partition + order
     any_null = " OR ".join(f"{col.quote_ident(k)} IS NULL" for k in keys)
     part_sql = ", ".join(col.quote_ident(p) for p in partition)
@@ -332,7 +352,7 @@ def build_tables(
     result: dict[str, Dataset] = {}
     for name, table in finals.items():
         ds = cfg.datasets[name]
-        columns = _describe(con, table)
+        columns = [(c, t) for c, t in _describe(con, table) if c != INPUT_ORDER]
         types = dict(columns)
         lot, order = ds.get("lot"), ds.get("order", [])
         flow_columns = None
@@ -371,6 +391,11 @@ def build_tables(
             rows=_count(con, table),
             has_steps=has_steps,
             flow_columns=flow_columns,
+            source_column=ds.get("source_column") if ds.get("union") else None,
+            input_order=INPUT_ORDER,
+            sequence_column=order[0]
+            if len(order) == 1 and order[0] in types and col.is_allowed(types[order[0]])
+            else None,
         )
     if errors:
         raise ConfigError(errors)

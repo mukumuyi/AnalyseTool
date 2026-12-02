@@ -98,6 +98,30 @@ body {
   overflow-wrap: anywhere;
 }
 .gantt-plot .point path:focus-visible { outline: 2px solid var(--text-primary); }
+.gantt-plot .point path[aria-pressed="true"] {
+  stroke: var(--text-primary) !important;
+  stroke-width: 2px !important;
+}
+.gantt-history {
+  margin-top: 12px;
+  border-top: 1px solid var(--border);
+  padding-top: 12px;
+}
+.chart-gantt.gantt-showing-history { max-height: none; overflow: clip; }
+.gantt-history-header, .gantt-history-legend {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  padding: 4px 8px;
+}
+.gantt-history-header { justify-content: space-between; }
+.gantt-history-header h3 { margin: 0; }
+.gantt-history-count { width: 7em; }
+.gantt-history-legend { font-size: 12px; }
+.gantt-history-key { display: inline-flex; align-items: center; gap: 5px; }
+.gantt-history-swatch { width: 10px; height: 10px; border-radius: 2px; }
+.gantt-history-status:not(:empty) { padding: 16px 8px; color: var(--text-secondary); }
 .chart-message { color: var(--text-secondary); padding: 40px 8px; text-align: center; }
 .chart-error { color: var(--warn); padding: 40px 8px; text-align: center; }
 table.data { border-collapse: collapse; width: 100%; font-size: 12px; }
