@@ -128,20 +128,30 @@ class Explorer:
             if self._closed:
                 return
             self._closed = True
-        try:
-            self.con.close()
-        finally:
-            shutil.rmtree(self.tmpdir, ignore_errors=True)
+        _close_duckdb(self.con, self.tmpdir)
+
+
+def _close_duckdb(con: duckdb.DuckDBPyConnection | None, tmpdir: Path) -> None:
+    try:
+        if con is not None:
+            con.close()
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
 
 
 def _open_duckdb() -> tuple[duckdb.DuckDBPyConnection, Path]:
     tmpdir = Path(tempfile.mkdtemp(prefix="data_explorer_"))
-    con = duckdb.connect(str(tmpdir / "explorer.duckdb"))
+    con = None
     try:
-        con.execute("SET TimeZone = 'UTC'")
-    except duckdb.Error:
-        pass  # ICU が無い環境（TZ 付きの列が無ければ影響しない）
-    con.execute("SET temp_directory = ?", [str(tmpdir / "spill")])
+        con = duckdb.connect(str(tmpdir / "explorer.duckdb"))
+        try:
+            con.execute("SET TimeZone = 'UTC'")
+        except duckdb.Error:
+            pass  # ICU が無い環境（TZ 付きの列が無ければ影響しない）
+        con.execute("SET temp_directory = ?", [str(tmpdir / "spill")])
+    except BaseException:
+        _close_duckdb(con, tmpdir)
+        raise
     return con, tmpdir
 
 
@@ -158,11 +168,10 @@ def build_explorer(cfg: ExplorerConfig) -> Explorer:
         errors = check_charts(cfg, schema, con)
         if errors:
             raise ConfigError(errors)
+        return Explorer(cfg, con, tmpdir, datasets)
     except BaseException:
-        con.close()
-        shutil.rmtree(tmpdir, ignore_errors=True)
+        _close_duckdb(con, tmpdir)
         raise
-    return Explorer(cfg, con, tmpdir, datasets)
 
 
 def create_explorer(config_path: str | Path) -> Explorer:
@@ -209,6 +218,11 @@ def main(argv: list[str] | None = None) -> int:
         except ConfigError as e:
             _print_errors(e.messages)
             return 1
+        except RuntimeError as e:
+            # DuckDB の実行中は KeyboardInterrupt が RuntimeError に包まれることがある。
+            if isinstance(e.__cause__, KeyboardInterrupt):
+                return 0
+            raise
         server.explorer = explorer
         print(f"起動しました: {server_url(server)}", flush=True)
         try:

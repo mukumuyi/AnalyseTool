@@ -6,6 +6,7 @@ design.md「起動時の処理」2。各段で誤りがあれば、その段の�
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -53,6 +54,12 @@ def _describe(con: duckdb.DuckDBPyConnection, table: str) -> list[tuple[str, str
     return [(str(r[0]), str(r[1])) for r in rows]
 
 
+def _visible_columns(columns: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    return [
+        (name, type_name) for name, type_name in columns if not name.startswith("__")
+    ]
+
+
 def _count(con: duckdb.DuckDBPyConnection, table: str) -> int:
     row = con.execute(f"SELECT count(*) FROM {table}").fetchone()
     return int(row[0]) if row else 0
@@ -90,9 +97,15 @@ def _apply_computed_and_filter(
     flt = ds.get("filter")
     if flt:
         try:
-            con.execute(
-                f"CREATE TABLE {final_table} AS SELECT * FROM {current} WHERE ({flt})"
-            )
+            select = f"SELECT * FROM {current} WHERE ({flt})"
+            if ds.get("union") and ds.get("lot") and ds.get("order"):
+                cols = [c for c, _ in _describe(con, current)]
+                partition = [ds["source_column"], *ds["lot"]]
+                order = ds["order"]
+                if all(c in cols for c in [*partition, *order]):
+                    # 結合結果は別の結合元にならない。行条件を当てたまま最終表へ書ける。
+                    select = _step_select(f"({select})", cols, partition, order)
+            con.execute(f"CREATE TABLE {final_table} AS {select}")
         except duckdb.Error as e:
             errors.append(f"データ {name}: 絞り込み {flt} を当てられません: {e}")
             con.execute(f"DROP TABLE IF EXISTS {final_table}")
@@ -100,10 +113,7 @@ def _apply_computed_and_filter(
         if current != src_table:
             con.execute(f"DROP TABLE {current}")
     else:
-        if current == src_table:
-            con.execute(f"CREATE TABLE {final_table} AS SELECT * FROM {current}")
-        else:
-            con.execute(f"ALTER TABLE {current} RENAME TO {final_table}")
+        con.execute(f"ALTER TABLE {current} RENAME TO {final_table}")
     return True
 
 
@@ -173,12 +183,26 @@ def _load_base(
         raw = f"raw_{tables[name]}"
         try:
             projection = _select_list(columns, set(selected))
-            rows = load_parquet_table(
-                con,
-                raw,
-                str(path),
-                f"{projection}, row_number() OVER () AS {INPUT_ORDER}",
-            )
+            projection += f", row_number() OVER () AS {INPUT_ORDER}"
+            lot, order = ds.get("lot"), ds.get("order")
+            if (
+                lot
+                and order
+                and not (ds.get("computed") or ds.get("filter"))
+                and all(c in source_types for c in [*lot, *order])
+            ):
+                # 入力にそのまま作業順を付けられる場合は、一度だけ書き出す。
+                select = _step_select(
+                    f"(SELECT {projection} FROM read_parquet(?))",
+                    list(source_types),
+                    lot,
+                    order,
+                    input_order_is_unique=True,
+                )
+                con.execute(f"CREATE TABLE {raw} AS {select}", [str(path)])
+                rows = _count(con, raw)
+            else:
+                rows = load_parquet_table(con, raw, str(path), projection)
         except duckdb.Error as e:
             errors.append(f"データ {name}: ファイル {path} を読めません: {e}")
             continue
@@ -199,6 +223,7 @@ def _build_union(
     tables: dict[str, str],
     errors: list[str],
     raw_name: str,
+    contiguous_order: bool,
 ) -> str | None:
     """結合データの元テーブル（由来列付き）を作る。誤りがあれば None。
 
@@ -208,10 +233,7 @@ def _build_union(
     """
     union: dict[str, str] = ds["union"]
     source = ds["source_column"]
-    described = {
-        src: [(c, t) for c, t in _describe(con, tables[src]) if c != INPUT_ORDER]
-        for src in union
-    }
+    described = {src: _visible_columns(_describe(con, tables[src])) for src in union}
     ok = True
     for src, cols in described.items():
         if source in {c for c, _ in cols}:
@@ -247,26 +269,43 @@ def _build_union(
     if not ok:
         return None
     col_list = ", ".join(col.quote_ident(c) for c, _ in described[first])
-    selects = [
-        f"SELECT {col.quote_literal(label)} AS {col.quote_ident(source)}, {col_list}, "
-        f"{i} AS __union_part, {INPUT_ORDER} FROM {tables[src]}"
-        for i, (src, label) in enumerate(union.items())
-    ]
-    raw = raw_name
+    selects: list[str] = []
+    offset = 0
+    for i, (src, label) in enumerate(union.items()):
+        table = tables[src]
+        if contiguous_order:
+            # ロード時の 1..N が連続なら、全体を整列せずに同じ連番を作れる。
+            ids = f"{INPUT_ORDER} + {offset} AS {INPUT_ORDER}"
+            offset += _count(con, table)
+        else:
+            ids = f"{i} AS __union_part, {INPUT_ORDER}"
+        selects.append(
+            f"SELECT {col.quote_literal(label)} AS {col.quote_ident(source)}, "
+            f"{col_list}, {ids} FROM {table}"
+        )
     union_sql = " UNION ALL ".join(selects)
-    con.execute(
-        f"CREATE TABLE {raw} AS SELECT * EXCLUDE (__union_part, {INPUT_ORDER}), "
-        f"row_number() OVER (ORDER BY __union_part, {INPUT_ORDER}) AS {INPUT_ORDER} "
-        f"FROM ({union_sql})"
-    )
-    return raw
+    if not contiguous_order:
+        union_sql = (
+            f"SELECT * EXCLUDE (__union_part, {INPUT_ORDER}), "
+            f"row_number() OVER (ORDER BY __union_part, {INPUT_ORDER}) AS {INPUT_ORDER} "
+            f"FROM ({union_sql})"
+        )
+    # 計算・絞り込みで最終表を別に作る場合、結合直後の表はこの接続だけで使う。
+    table_type = "TEMP TABLE" if ds.get("computed") or ds.get("filter") else "TABLE"
+    con.execute(f"CREATE {table_type} {raw_name} AS {union_sql}")
+    return raw_name
 
 
-def _add_step_columns(
-    con: duckdb.DuckDBPyConnection, table: str, partition: list[str], order: list[str]
-) -> None:
-    """前後工程用の隠し列 `__lot`（ロットの整数キー）と `__pos`（ロット内の連番）を足す。"""
-    cols = [c for c, _ in _describe(con, table)]
+def _step_select(
+    source: str,
+    cols: list[str],
+    partition: list[str],
+    order: list[str],
+    *,
+    input_order_is_unique: bool = False,
+) -> str:
+    """前後工程用の `__lot`（ロットの一意キー）と `__pos`（ロット内の連番）を付ける。"""
+    # __lot は等値結合用のキー。値の順序はロット列の並びを表さない。
     rest = [
         c for c in cols if c not in partition and c not in order and c != INPUT_ORDER
     ]
@@ -277,18 +316,28 @@ def _add_step_columns(
         [col.quote_ident(o) for o in order]
         + [f"{col.quote_ident(r)} NULLS LAST" for r in rest]
     )
+    if input_order_is_unique:
+        projection, row_key = "*", INPUT_ORDER
+    else:
+        projection, row_key = "* EXCLUDE (__step_row)", "__step_row"
+        source = f"(SELECT *, row_number() OVER () AS __step_row FROM {source})"
+    return f"""
+        SELECT {projection},
+               CASE WHEN {any_null} THEN NULL
+                    ELSE first_value({row_key}) OVER lot_order END AS __lot,
+               CASE WHEN {any_null} THEN NULL
+                    ELSE row_number() OVER lot_order END AS __pos
+        FROM {source}
+        WINDOW lot_order AS (PARTITION BY ({any_null}), {part_sql} ORDER BY {order_sql})
+    """
+
+
+def _add_step_columns(
+    con: duckdb.DuckDBPyConnection, table: str, partition: list[str], order: list[str]
+) -> None:
+    cols = [c for c, _ in _describe(con, table)]
     work = f"{table}_s"
-    con.execute(
-        f"""
-        CREATE TABLE {work} AS
-        SELECT *,
-               CASE WHEN {any_null} THEN NULL
-                    ELSE dense_rank() OVER (ORDER BY ({any_null}), {part_sql}) END AS __lot,
-               CASE WHEN {any_null} THEN NULL
-                    ELSE row_number() OVER (PARTITION BY ({any_null}), {part_sql} ORDER BY {order_sql}) END AS __pos
-        FROM {table}
-        """
-    )
+    con.execute(f"CREATE TABLE {work} AS {_step_select(table, cols, partition, order)}")
     con.execute(f"DROP TABLE {table}")
     con.execute(f"ALTER TABLE {work} RENAME TO {table}")
 
@@ -298,13 +347,43 @@ def count_color_values(
 ) -> dict[str, Any]:
     """列の値の種類（正規化後、NULL も1種類）を数える。21件目で打ち切り、20種類以下なら値の一覧も返す。"""
     expr = col.normalized_expr(col.quote_ident(name), type_name)
+    # 部分集合で上限を超えれば、全件の DISTINCT を求める必要はない。
+    qname = col.quote_ident(name)
     rows = con.execute(
-        f"SELECT v FROM (SELECT DISTINCT {expr} AS v FROM {table}) LIMIT {COLOR_LIMIT + 1}"
+        f"SELECT DISTINCT {expr} FROM (SELECT {qname} FROM {table} LIMIT 4096) "
+        f"LIMIT {COLOR_LIMIT + 1}"
     ).fetchall()
+    if len(rows) <= COLOR_LIMIT:
+        rows = con.execute(
+            f"SELECT DISTINCT {expr} FROM {table} LIMIT {COLOR_LIMIT + 1}"
+        ).fetchall()
     values = [r[0] for r in rows]
     if len(values) > COLOR_LIMIT:
         return {"count": COLOR_LIMIT + 1, "over_limit": True}
     return {"count": len(values), "values": values}
+
+
+def _union_observes_input_order(
+    con: duckdb.DuckDBPyConnection, ds: dict[str, Any]
+) -> bool:
+    expressions = [item["expr"] for item in ds.get("computed", [])]
+    expressions.append(ds.get("filter") or "")
+    tokens = set(re.findall(r"\b\w+\b", " ".join(expressions).lower()))
+    if tokens & {"rowid", "over", "select"}:
+        return True
+    if not tokens:
+        return False
+    # random() や nextval() などは、評価順が変わると各行の結果も変わる。
+    try:
+        row = con.execute(
+            "SELECT EXISTS (SELECT 1 FROM duckdb_functions() WHERE has_side_effects "
+            "AND lower(function_name) IN (SELECT unnest(?)))",
+            [sorted(tokens)],
+        ).fetchone()
+    except (duckdb.BinderException, duckdb.CatalogException):
+        # 版によって関数の副作用を確認できない場合は、元の順序で評価する。
+        return True
+    return bool(row and row[0])
 
 
 def build_tables(
@@ -337,7 +416,20 @@ def build_tables(
             continue
         if any(src not in finals for src in ds["union"]):
             continue
-        union_raw = _build_union(con, name, ds, finals, errors, f"raw_{tables[name]}")
+        # 作業順を付けない結合の行順は、浮動小数点の集計にも影響する。
+        contiguous_order = (
+            bool(ds.get("lot") and ds.get("order"))
+            and all(
+                not (
+                    cfg.datasets[src].get("computed") or cfg.datasets[src].get("filter")
+                )
+                for src in ds["union"]
+            )
+            and not _union_observes_input_order(con, ds)
+        )
+        union_raw = _build_union(
+            con, name, ds, finals, errors, f"raw_{tables[name]}", contiguous_order
+        )
         if union_raw is None:
             continue
         raw = union_raw
@@ -352,7 +444,8 @@ def build_tables(
     result: dict[str, Dataset] = {}
     for name, table in finals.items():
         ds = cfg.datasets[name]
-        columns = [(c, t) for c, t in _describe(con, table) if c != INPUT_ORDER]
+        described = _describe(con, table)
+        columns = _visible_columns(described)
         types = dict(columns)
         lot, order = ds.get("lot"), ds.get("order", [])
         flow_columns = None
@@ -382,7 +475,8 @@ def build_tables(
                 partition = ([ds["source_column"]] if ds.get("union") else []) + list(
                     lot
                 )
-                _add_step_columns(con, table, partition, list(order))
+                if not any(c == "__pos" for c, _ in described):
+                    _add_step_columns(con, table, partition, list(order))
                 has_steps = True
         result[name] = Dataset(
             name=name,
