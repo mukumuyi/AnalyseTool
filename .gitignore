@@ -15,3 +15,6 @@ wheels/
 /output/*
 !/output/.gitkeep
 
+
+# data_explorer の加工済み DuckDB キャッシュ
+.*.data_explorer/

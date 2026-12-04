@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -45,6 +46,45 @@ def read_json(path: str | Path) -> Any:
     """
     text = Path(path).read_text(encoding="utf-8")
     return json.loads(text, object_pairs_hook=_no_duplicates)
+
+
+def connect_duckdb(
+    path: Path, tmpdir: Path, *, read_only: bool = False
+) -> duckdb.DuckDBPyConnection:
+    """起動専用の DuckDB 接続を作り、タイムゾーンとスピル先を設定する。"""
+    con = duckdb.connect(str(path), read_only=read_only)
+    try:
+        try:
+            con.execute("SET TimeZone = 'UTC'")
+        except duckdb.Error:
+            pass  # ICU が無い環境
+        con.execute("SET temp_directory = ?", [str(tmpdir / "spill")])
+    except BaseException:
+        con.close()
+        raise
+    return con
+
+
+def close_duckdb(con: duckdb.DuckDBPyConnection | None, tmpdir: Path) -> None:
+    """接続と起動専用ディレクトリを片付ける。"""
+    try:
+        if con is not None:
+            con.close()
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def open_temporary_duckdb(
+    parent: Path | None = None,
+) -> tuple[duckdb.DuckDBPyConnection, Path]:
+    """今回の起動で使う新しい DB を作る。"""
+    tmpdir = Path(tempfile.mkdtemp(prefix="data_explorer_", dir=parent))
+    try:
+        con = connect_duckdb(tmpdir / "explorer.duckdb", tmpdir)
+    except BaseException:
+        close_duckdb(None, tmpdir)
+        raise
+    return con, tmpdir
 
 
 def describe_parquet(
