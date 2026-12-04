@@ -15,6 +15,7 @@ import socket
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 from analyse_tool.general.data_explorer.visualize import index_html
 
@@ -96,18 +97,31 @@ class _Handler(http.server.BaseHTTPRequestHandler):
 
     # --- 応答 ---------------------------------------------------------------
 
-    def _send(self, status: int, body: bytes, content_type: str) -> None:
+    def _send(
+        self,
+        status: int,
+        body: bytes,
+        content_type: str,
+        *,
+        request_id: str | None = None,
+    ) -> None:
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
+        if request_id is not None:
+            self.send_header("X-Explorer-Request-Id", request_id)
         self.end_headers()
         self.wfile.write(body)
 
-    def _send_json(self, status: int, data: Any) -> None:
+    def _send_json(
+        self, status: int, data: Any, *, request_id: str | None = None
+    ) -> None:
         body = json.dumps(data, ensure_ascii=False, allow_nan=False).encode("utf-8")
-        self._send(status, body, "application/json; charset=utf-8")
+        self._send(
+            status, body, "application/json; charset=utf-8", request_id=request_id
+        )
 
     def do_GET(self) -> None:
         if not self._host_ok():
@@ -158,7 +172,15 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         path = urlsplit(self.path).path
         explorer = self.server.explorer
         if path == "/api/chart":
-            self._send_json(200, explorer.chart(payload))
+            if getattr(explorer, "timing", None) is None:
+                self._send_json(200, explorer.chart(payload))
+            else:
+                request_id = uuid4().hex
+                self._send_json(
+                    200,
+                    explorer.chart(payload, request_id=request_id),
+                    request_id=request_id,
+                )
         elif path == "/api/save":
             self._send_json(200, explorer.save(payload))
         else:

@@ -16,6 +16,7 @@ import sys
 import threading
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import duckdb
 
@@ -33,6 +34,12 @@ from analyse_tool.general.data_explorer.config import (
 from analyse_tool.general.data_explorer.io import close_duckdb, read_json, save_json
 from analyse_tool.general.data_explorer.io import open_temporary_duckdb as _open_duckdb
 from analyse_tool.general.data_explorer.process import Dataset, build_tables
+from analyse_tool.general.data_explorer.timing import (
+    TimingLog,
+    collect,
+    identifier,
+    measure,
+)
 from analyse_tool.general.data_explorer.work_log import (
     LogWriteError,
     WorkLog,
@@ -52,11 +59,13 @@ class Explorer:
         con: duckdb.DuckDBPyConnection,
         tmpdir: Path,
         datasets: dict[str, Dataset],
+        timing: TimingLog | None = None,
     ) -> None:
         self.cfg = cfg
         self.con = con
         self.tmpdir = tmpdir
         self.datasets = datasets
+        self.timing = timing
         self.analyzer = Analyzer(con, datasets, cfg.series_order)
         self._lock = threading.Lock()
         self._closed = False
@@ -74,6 +83,7 @@ class Explorer:
             for cid, c in self.cfg.charts.items()
         }
         return {
+            **({"performance_timing": True} if self.timing is not None else {}),
             "config": {
                 "charts": charts,
                 "layout": [list(row) for row in self.cfg.layout],
@@ -87,9 +97,39 @@ class Explorer:
             "color_values": meta_color_values(self.datasets),
         }
 
-    def chart(self, request: dict[str, Any]) -> dict[str, Any]:
+    def chart(
+        self, request: dict[str, Any], *, request_id: str | None = None
+    ) -> dict[str, Any]:
         """`POST /api/chart` の応答。"""
-        return self.analyzer.chart(request)
+        if self.timing is None or self.timing.failed:
+            return self.analyzer.chart(request)
+        cid = chart_id = chart_type = None
+        if isinstance(request, dict):
+            cid = request.get("chart")
+            if isinstance(cid, str) and cid in self.cfg.charts:
+                chart_id = identifier(cid)
+                charts = request.get("charts")
+                chart = charts.get(cid) if isinstance(charts, dict) else None
+                kind = chart.get("type") if isinstance(chart, dict) else None
+                if kind in config_mod.CHART_TYPES:
+                    chart_type = (
+                        "gantt_history"
+                        if kind == "gantt" and "history" in request
+                        else kind
+                    )
+        with (
+            collect(
+                self.timing,
+                request_id=request_id or uuid4().hex,
+                chart_id=chart_id,
+                chart_type=chart_type,
+            ),
+            measure("chart.total") as measurement,
+        ):
+            result = self.analyzer.chart(request)
+            if measurement is not None:
+                measurement.failed = "error" in result
+            return result
 
     def save(self, request: dict[str, Any]) -> dict[str, Any]:
         """`POST /api/save`（P2）: 画面状態を設定ファイルに書き戻す。"""
@@ -138,25 +178,29 @@ class Explorer:
 
 def build_explorer(cfg: ExplorerConfig) -> Explorer:
     """CLI 用に、加工済みデータを再利用または作成して Explorer を返す。"""
-    con, tmpdir, datasets = open_or_build(cfg)
-    try:
-        return Explorer(cfg, con, tmpdir, datasets)
-    except BaseException:
-        close_duckdb(con, tmpdir)
-        raise
+    timing = TimingLog(cfg.path) if cfg.performance_timing else None
+    with collect(timing), measure("startup.total"):
+        con, tmpdir, datasets = open_or_build(cfg)
+        try:
+            return Explorer(cfg, con, tmpdir, datasets, timing)
+        except BaseException:
+            close_duckdb(con, tmpdir)
+            raise
 
 
 def create_explorer(config_path: str | Path) -> Explorer:
     """設定を読み、一時 DB 上に Explorer を作る（サーバーは起動しない）。"""
     cfg = load_config(config_path)
-    con, tmpdir = _open_duckdb()
-    try:
-        datasets = build_tables(con, cfg)
-        validate_charts(cfg, con, datasets)
-        return Explorer(cfg, con, tmpdir, datasets)
-    except BaseException:
-        close_duckdb(con, tmpdir)
-        raise
+    timing = TimingLog(cfg.path) if cfg.performance_timing else None
+    with collect(timing), measure("startup.total"):
+        con, tmpdir = _open_duckdb()
+        try:
+            datasets = build_tables(con, cfg)
+            validate_charts(cfg, con, datasets)
+            return Explorer(cfg, con, tmpdir, datasets, timing)
+        except BaseException:
+            close_duckdb(con, tmpdir)
+            raise
 
 
 def _port_in_use(e: OSError) -> bool:

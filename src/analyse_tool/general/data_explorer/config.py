@@ -73,6 +73,10 @@ class ExplorerConfig:
         return self.path.parent
 
     @property
+    def performance_timing(self) -> bool:
+        return self.raw.get("performance_timing") is True
+
+    @property
     def log_dir(self) -> Path:
         if "log_dir" not in self.raw:
             return Path(__file__).resolve().parents[4] / "logs" / "data_explorer"
@@ -171,6 +175,8 @@ def load_config(path: str | Path) -> ExplorerConfig:
 
 
 def _check_structure(raw: dict[str, Any], errors: list[str]) -> None:
+    if "performance_timing" in raw and not isinstance(raw["performance_timing"], bool):
+        errors.append("performance_timing は JSON の真偽値で指定してください")
     if "log_dir" in raw:
         log_dir = raw["log_dir"]
         if not isinstance(log_dir, str) or not log_dir.strip() or "\0" in log_dir:
