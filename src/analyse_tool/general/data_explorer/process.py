@@ -386,6 +386,7 @@ def _union_observes_input_order(
     return bool(row and row[0])
 
 
+# 加工結果やメタ情報の互換性が変わるときは cache.py の _CACHE_VERSION を更新する。
 def build_tables(
     con: duckdb.DuckDBPyConnection, cfg: ExplorerConfig
 ) -> dict[str, Dataset]:

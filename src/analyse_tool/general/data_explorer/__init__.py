@@ -2,7 +2,7 @@
 切り替えながらマーキング連動で探索できる画面を、ローカルサーバー（127.0.0.1）で開くツール。
 
 `scripts/general/data_explorer.py` から `sys.exit(main())` で呼ばれる。
-起動時に DuckDB（一時ディレクトリのデータベースファイル）へデータを読み込み、画面の操作ごとに
+起動時に加工済み DuckDB を用意し、画面の操作ごとに
 `Explorer.chart` が集計して小さい結果だけを返す（`.steering/20261127-data-explorer/design.md`）。
 """
 
@@ -11,10 +11,8 @@ from __future__ import annotations
 import errno
 import os
 import shlex
-import shutil
 import signal
 import sys
-import tempfile
 import threading
 from pathlib import Path
 from typing import Any
@@ -23,16 +21,17 @@ import duckdb
 
 from analyse_tool.general.data_explorer import config as config_mod
 from analyse_tool.general.data_explorer.analyze import Analyzer, meta_color_values
+from analyse_tool.general.data_explorer.cache import open_or_build, validate_charts
 from analyse_tool.general.data_explorer.cli import parse_args
 from analyse_tool.general.data_explorer.config import (
     ConfigError,
     ExplorerConfig,
-    check_charts,
     load_config,
     merge_state,
     with_defaults,
 )
-from analyse_tool.general.data_explorer.io import read_json, save_json
+from analyse_tool.general.data_explorer.io import close_duckdb, read_json, save_json
+from analyse_tool.general.data_explorer.io import open_temporary_duckdb as _open_duckdb
 from analyse_tool.general.data_explorer.process import Dataset, build_tables
 
 __all__ = ["ConfigError", "Explorer", "create_explorer", "main"]
@@ -123,64 +122,35 @@ class Explorer:
         return {"saved": True, "path": str(out)}
 
     def close(self) -> None:
-        """接続を閉じ、一時ディレクトリ（一時のデータベースファイル）を消す。"""
+        """接続を閉じ、今回の起動専用ディレクトリを消す。"""
         with self._lock:
             if self._closed:
                 return
             self._closed = True
-        _close_duckdb(self.con, self.tmpdir)
-
-
-def _close_duckdb(con: duckdb.DuckDBPyConnection | None, tmpdir: Path) -> None:
-    try:
-        if con is not None:
-            con.close()
-    finally:
-        shutil.rmtree(tmpdir, ignore_errors=True)
-
-
-def _open_duckdb() -> tuple[duckdb.DuckDBPyConnection, Path]:
-    tmpdir = Path(tempfile.mkdtemp(prefix="data_explorer_"))
-    con = None
-    try:
-        con = duckdb.connect(str(tmpdir / "explorer.duckdb"))
-        try:
-            con.execute("SET TimeZone = 'UTC'")
-        except duckdb.Error:
-            pass  # ICU が無い環境（TZ 付きの列が無ければ影響しない）
-        con.execute("SET temp_directory = ?", [str(tmpdir / "spill")])
-    except BaseException:
-        _close_duckdb(con, tmpdir)
-        raise
-    return con, tmpdir
+        close_duckdb(self.con, self.tmpdir)
 
 
 def build_explorer(cfg: ExplorerConfig) -> Explorer:
-    """読み込んだ設定からテーブルを作り、検査して Explorer を返す。
-
-    Raises:
-        ConfigError: テーブル作成・検査の誤り。
-    """
-    con, tmpdir = _open_duckdb()
+    """CLI 用に、加工済みデータを再利用または作成して Explorer を返す。"""
+    con, tmpdir, datasets = open_or_build(cfg)
     try:
-        datasets = build_tables(con, cfg)
-        schema = {name: d.columns for name, d in datasets.items()}
-        errors = check_charts(cfg, schema, con)
-        if errors:
-            raise ConfigError(errors)
         return Explorer(cfg, con, tmpdir, datasets)
     except BaseException:
-        _close_duckdb(con, tmpdir)
+        close_duckdb(con, tmpdir)
         raise
 
 
 def create_explorer(config_path: str | Path) -> Explorer:
-    """設定の読み込み・テーブル作成・検査までを行う（サーバーは起動しない）。
-
-    Raises:
-        ConfigError: 起動時の誤り（`messages` に理由を全て持つ）。
-    """
-    return build_explorer(load_config(config_path))
+    """設定を読み、一時 DB 上に Explorer を作る（サーバーは起動しない）。"""
+    cfg = load_config(config_path)
+    con, tmpdir = _open_duckdb()
+    try:
+        datasets = build_tables(con, cfg)
+        validate_charts(cfg, con, datasets)
+        return Explorer(cfg, con, tmpdir, datasets)
+    except BaseException:
+        close_duckdb(con, tmpdir)
+        raise
 
 
 def _port_in_use(e: OSError) -> bool:
