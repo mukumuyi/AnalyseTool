@@ -73,6 +73,12 @@ class ExplorerConfig:
         return self.path.parent
 
     @property
+    def log_dir(self) -> Path:
+        if "log_dir" not in self.raw:
+            return Path(__file__).resolve().parents[4] / "logs" / "data_explorer"
+        return self.base_dir / self.raw["log_dir"]
+
+    @property
     def datasets(self) -> dict[str, dict[str, Any]]:
         return self.raw["datasets"]
 
@@ -165,6 +171,10 @@ def load_config(path: str | Path) -> ExplorerConfig:
 
 
 def _check_structure(raw: dict[str, Any], errors: list[str]) -> None:
+    if "log_dir" in raw:
+        log_dir = raw["log_dir"]
+        if not isinstance(log_dir, str) or not log_dir.strip() or "\0" in log_dir:
+            errors.append("log_dir は空でないディレクトリのパスを指定してください")
     datasets = raw.get("datasets")
     charts = raw.get("charts")
     layout = raw.get("layout")
@@ -790,7 +800,7 @@ def merge_state(
 
     画面で扱う項目は状態どおりに置き換え、状態に無い項目は削除する。それ以外の項目（`title`・未知のキー）と、
     グラフ以外のキー（`datasets`・`layout`・`series_order` など）は元のまま残す。
-    別のディレクトリに保存するときは、`datasets` の相対パスを保存先から見た相対パスに書き換える。
+    別のディレクトリに保存するときは、データとログの相対パスを保存先から見た相対パスに書き換える。
     """
     out = copy.deepcopy(original)
     for cid, state in charts.items():
@@ -832,13 +842,21 @@ def merge_state(
         out.pop("marks", None)
     if original_dir.resolve() != out_dir.resolve():
         for ds in out.get("datasets", {}).values():
-            p = ds.get("path") if isinstance(ds, dict) else None
-            if isinstance(p, str) and not Path(p).is_absolute():
-                absolute = (original_dir / p).resolve()
-                try:
-                    ds["path"] = Path(
-                        os.path.relpath(absolute, out_dir.resolve())
-                    ).as_posix()
-                except ValueError:  # 別のドライブなど
-                    ds["path"] = str(absolute)
+            if isinstance(ds, dict):
+                _rebase_path(ds, "path", original_dir, out_dir)
+        _rebase_path(out, "log_dir", original_dir, out_dir)
     return out
+
+
+def _rebase_path(
+    settings: dict[str, Any], key: str, original_dir: Path, out_dir: Path
+) -> None:
+    value = settings.get(key)
+    if isinstance(value, str) and not Path(value).is_absolute():
+        absolute = (original_dir / value).resolve()
+        try:
+            settings[key] = Path(
+                os.path.relpath(absolute, out_dir.resolve())
+            ).as_posix()
+        except ValueError:  # 別のドライブなど
+            settings[key] = str(absolute)
