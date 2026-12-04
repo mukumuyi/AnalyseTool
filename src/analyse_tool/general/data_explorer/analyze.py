@@ -32,6 +32,7 @@ from analyse_tool.general.data_explorer.config import (
     with_defaults,
 )
 from analyse_tool.general.data_explorer.process import COLOR_LIMIT, Dataset
+from analyse_tool.general.data_explorer.work_log import active_log, operation
 
 LINE_CATEGORY_LIMIT = 1000
 TABLE_ROW_LIMIT = 1000
@@ -343,6 +344,7 @@ class Analyzer:
         self.con = con
         self.datasets = datasets
         self.series_order = series_order
+        self.log = active_log()
 
     # --- 入口 ---------------------------------------------------------------
 
@@ -632,13 +634,14 @@ class _Query:
                 if self.ignored_flow_selections:
                     out["ignored_flow_selections"] = self.ignored_flow_selections
             return out
-        if ctype in ("bar", "pareto"):
-            return self.run_category()
-        if ctype == "line":
-            return self.run_line()
         if ctype == "flow":
             return self.run_flow(cid)
-        return self.run_table()
+        with operation("chart", log=self.a.log, chart=cid, type=ctype):
+            if ctype in ("bar", "pareto"):
+                return self.run_category()
+            if ctype == "line":
+                return self.run_line()
+            return self.run_table()
 
     # --- 色分け・差 ---------------------------------------------------------
 
@@ -998,16 +1001,17 @@ class _Query:
             }
         if flow_columns is not None:
             return self.run_sequence_flow(cid, base_vals, *flow_columns)
-        color, series, notes = self.color_setup(cid)
-        selectable, diff_on, m, s = self.diff_setup(cid, color, series, notes)
-        diff_on = diff_on and selectable
-        conds = self.active_conditions(cid)
-        wsql, wparams = self.where(conds, cid)
-        bsql, bparams = values_condition_sql(x, xt, base_vals)
-        steps = int(c.get("steps", 5))
-        H = col.normalized_expr("h." + col.quote_ident(x), xt)
-        occ = self.cur.execute(
-            f"""
+        with operation("chart", log=self.a.log, chart=cid, type="flow"):
+            color, series, notes = self.color_setup(cid)
+            selectable, diff_on, m, s = self.diff_setup(cid, color, series, notes)
+            diff_on = diff_on and selectable
+            conds = self.active_conditions(cid)
+            wsql, wparams = self.where(conds, cid)
+            bsql, bparams = values_condition_sql(x, xt, base_vals)
+            steps = int(c.get("steps", 5))
+            H = col.normalized_expr("h." + col.quote_ident(x), xt)
+            occ = self.cur.execute(
+                f"""
             WITH base AS (
                 SELECT __lot, __pos FROM {d.table}
                 WHERE ({wsql}) AND {bsql} AND __pos IS NOT NULL
@@ -1021,80 +1025,80 @@ class _Query:
             )
             SELECT step, o, count(*) FROM nb GROUP BY 1, 2
             """,
-            [*wparams, *bparams, steps, steps],
-        ).fetchall()
-        nbase_row = self.cur.execute(
-            f"SELECT count(*) FROM {d.table} WHERE ({wsql}) AND {bsql} AND __pos IS NOT NULL",
-            [*wparams, *bparams],
-        ).fetchone()
-        nbase = int(nbase_row[0]) if nbase_row else 0
-        untr_row = self.cur.execute(
-            f"SELECT count(*) FROM {d.table} WHERE ({wsql}) AND {bsql} AND __pos IS NULL",
-            [*wparams, *bparams],
-        ).fetchone()
-        untraceable = int(untr_row[0]) if untr_row else 0
-        if untraceable:
-            notes.append(f"前後をたどれない {untraceable}行")
-        out: dict[str, Any] = {
-            "kind": "flow",
-            "series": self.series_json(series, color),
-            "diff_available": selectable,
-            "diff_message": None,
-            "untraceable": untraceable,
-            "notes": notes,
-        }
-        if nbase == 0 and untraceable == 0:
-            # 基準工程の行が1行も無いときだけ空にする（たどれない行だけでも、基準工程の件数は数える）
-            out.update({"empty": True, "categories": [], "omitted_steps": 0})
-            return out
-        placed = place_steps(base_vals, [(r[0], int(r[1]), int(r[2])) for r in occ])
-        shown, omitted = select_steps(placed, xt)
-        if omitted:
-            notes.append(f"他 {omitted}工程を省略")
-        # 値: 表示する工程の全件を、範囲条件だけで絞って数える
-        range_conds = [cd for cd in conds if cd.kind == "range"]
-        rsql, rparams = self.where(range_conds, cid)
-        ssql, sparams = values_condition_sql(x, xt, [p[0] for p in shown])
-        X = col.normalized_expr(col.quote_ident(x), xt)
-        if color is not None:
-            C = col.normalized_expr(col.quote_ident(color), d.types[color])
-        else:
-            C = "NULL"
-        rows = self.cur.execute(
-            f"""
+                [*wparams, *bparams, steps, steps],
+            ).fetchall()
+            nbase_row = self.cur.execute(
+                f"SELECT count(*) FROM {d.table} WHERE ({wsql}) AND {bsql} AND __pos IS NOT NULL",
+                [*wparams, *bparams],
+            ).fetchone()
+            nbase = int(nbase_row[0]) if nbase_row else 0
+            untr_row = self.cur.execute(
+                f"SELECT count(*) FROM {d.table} WHERE ({wsql}) AND {bsql} AND __pos IS NULL",
+                [*wparams, *bparams],
+            ).fetchone()
+            untraceable = int(untr_row[0]) if untr_row else 0
+            if untraceable:
+                notes.append(f"前後をたどれない {untraceable}行")
+            out: dict[str, Any] = {
+                "kind": "flow",
+                "series": self.series_json(series, color),
+                "diff_available": selectable,
+                "diff_message": None,
+                "untraceable": untraceable,
+                "notes": notes,
+            }
+            if nbase == 0 and untraceable == 0:
+                # 基準工程の行が1行も無いときだけ空にする（たどれない行だけでも、基準工程の件数は数える）
+                out.update({"empty": True, "categories": [], "omitted_steps": 0})
+                return out
+            placed = place_steps(base_vals, [(r[0], int(r[1]), int(r[2])) for r in occ])
+            shown, omitted = select_steps(placed, xt)
+            if omitted:
+                notes.append(f"他 {omitted}工程を省略")
+            # 値: 表示する工程の全件を、範囲条件だけで絞って数える
+            range_conds = [cd for cd in conds if cd.kind == "range"]
+            rsql, rparams = self.where(range_conds, cid)
+            ssql, sparams = values_condition_sql(x, xt, [p[0] for p in shown])
+            X = col.normalized_expr(col.quote_ident(x), xt)
+            if color is not None:
+                C = col.normalized_expr(col.quote_ident(color), d.types[color])
+            else:
+                C = "NULL"
+            rows = self.cur.execute(
+                f"""
             SELECT __x, list(struct_pack(c := __c, v := __v)) FROM (
                 SELECT {X} AS __x, {C} AS __c, {self.agg_sql(cid)} AS __v
                 FROM {d.table} WHERE ({rsql}) AND {ssql} GROUP BY 1, 2
             ) GROUP BY 1
             """,
-            [*rparams, *sparams],
-        ).fetchall()
-        vals_by_step = {_vkey(r[0]): r[1] for r in rows}
-        agg = c.get("agg", "count")
-        cats = []
-        for step, off, _n in shown:
-            vals = self.values_by_series(
-                vals_by_step.get(_vkey(step), []), series, color, agg
-            )
-            diff = None
-            if diff_on:
-                vm = vals[series.index(m)] if m in series else None
-                vs = vals[series.index(s)] if s in series else None
-                if agg == "mean":
-                    diff = None if vm is None or vs is None else vm - vs
-                else:
-                    diff = (vm or 0) - (vs or 0)
-            cats.append(
-                {
-                    "value": to_json_value(step),
-                    "label": label_of(step),
-                    "offset": off,
-                    "values": vals,
-                    "diff": to_json_number(diff),
-                }
-            )
-        out.update({"empty": False, "categories": cats, "omitted_steps": omitted})
-        return out
+                [*rparams, *sparams],
+            ).fetchall()
+            vals_by_step = {_vkey(r[0]): r[1] for r in rows}
+            agg = c.get("agg", "count")
+            cats = []
+            for step, off, _n in shown:
+                vals = self.values_by_series(
+                    vals_by_step.get(_vkey(step), []), series, color, agg
+                )
+                diff = None
+                if diff_on:
+                    vm = vals[series.index(m)] if m in series else None
+                    vs = vals[series.index(s)] if s in series else None
+                    if agg == "mean":
+                        diff = None if vm is None or vs is None else vm - vs
+                    else:
+                        diff = (vm or 0) - (vs or 0)
+                cats.append(
+                    {
+                        "value": to_json_value(step),
+                        "label": label_of(step),
+                        "offset": off,
+                        "values": vals,
+                        "diff": to_json_number(diff),
+                    }
+                )
+            out.update({"empty": False, "categories": cats, "omitted_steps": omitted})
+            return out
 
     def sequence_flow_rows(
         self,
@@ -1185,15 +1189,16 @@ class _Query:
                 "notes": [],
                 "omitted_steps": 0,
             }
-        xt = d.types[self.charts[cid]["x"]]
-        color, series, notes = self.color_setup(cid)
-        selectable, diff_on, m, s = self.diff_setup(cid, color, series, notes)
-        scope = self.sequence_flow_rows(cid, base_vals, product, sequence, color)
-        name_order = col.name_order_sql(
-            'step COLLATE "binary"' if col.is_text(xt) else "step", xt
-        )
-        rows = self.cur.execute(
-            f"""
+        with operation("chart", log=self.a.log, chart=cid, type="flow"):
+            xt = d.types[self.charts[cid]["x"]]
+            color, series, notes = self.color_setup(cid)
+            selectable, diff_on, m, s = self.diff_setup(cid, color, series, notes)
+            scope = self.sequence_flow_rows(cid, base_vals, product, sequence, color)
+            name_order = col.name_order_sql(
+                'step COLLATE "binary"' if col.is_text(xt) else "step", xt
+            )
+            rows = self.cur.execute(
+                f"""
             WITH base AS MATERIALIZED ({scope.base}),
             targets AS ({scope.targets}),
             neighbors AS ({scope.neighbors}),
@@ -1219,50 +1224,50 @@ class _Query:
                    CASE WHEN delta = 0 THEN 0 ELSE greatest(candidates - ?, 0) END AS omitted
             FROM ranked WHERE delta = 0 OR pos <= ? ORDER BY delta, {name_order}
             """,
-            [
-                *scope.base_params,
-                *scope.target_params,
-                *scope.neighbor_params,
-                FLOW_STEP_LIMIT,
-                FLOW_STEP_LIMIT,
-            ],
-        ).fetchall()
+                [
+                    *scope.base_params,
+                    *scope.target_params,
+                    *scope.neighbor_params,
+                    FLOW_STEP_LIMIT,
+                    FLOW_STEP_LIMIT,
+                ],
+            ).fetchall()
 
-        untraceable = sum(row[3] for row in rows)
-        if untraceable:
-            notes.append(f"前後をたどれない {untraceable}行")
-        omitted = max((row[4] for row in rows), default=0)
-        if omitted:
-            notes.append(f"他 {omitted}工程を省略")
-        diff_indices = (series.index(m), series.index(s)) if diff_on else None
-        categories = []
-        for offset, work, counts, _, _ in rows:
-            values = self.values_by_series(counts, series, color, "count")
-            diff = (
-                values[diff_indices[0]] - values[diff_indices[1]]
-                if diff_indices
-                else None
-            )
-            categories.append(
-                {
-                    "value": to_json_value(work),
-                    "label": label_of(work),
-                    "offset": offset,
-                    "values": values,
-                    "diff": to_json_number(diff),
-                }
-            )
-        return {
-            "kind": "flow",
-            "series": self.series_json(series, color),
-            "diff_available": selectable,
-            "diff_message": None,
-            "untraceable": untraceable,
-            "notes": notes,
-            "empty": not categories,
-            "categories": categories,
-            "omitted_steps": omitted,
-        }
+            untraceable = sum(row[3] for row in rows)
+            if untraceable:
+                notes.append(f"前後をたどれない {untraceable}行")
+            omitted = max((row[4] for row in rows), default=0)
+            if omitted:
+                notes.append(f"他 {omitted}工程を省略")
+            diff_indices = (series.index(m), series.index(s)) if diff_on else None
+            categories = []
+            for offset, work, counts, _, _ in rows:
+                values = self.values_by_series(counts, series, color, "count")
+                diff = (
+                    values[diff_indices[0]] - values[diff_indices[1]]
+                    if diff_indices
+                    else None
+                )
+                categories.append(
+                    {
+                        "value": to_json_value(work),
+                        "label": label_of(work),
+                        "offset": offset,
+                        "values": values,
+                        "diff": to_json_number(diff),
+                    }
+                )
+            return {
+                "kind": "flow",
+                "series": self.series_json(series, color),
+                "diff_available": selectable,
+                "diff_message": None,
+                "untraceable": untraceable,
+                "notes": notes,
+                "empty": not categories,
+                "categories": categories,
+                "omitted_steps": omitted,
+            }
 
     # --- ガント ---------------------------------------------------------------
 
@@ -1380,34 +1385,37 @@ class _Query:
         }
         if not ids:
             return result
-        fields = self.gantt_columns(d, gantt)
-        projection = ", ".join(f"{expr} AS {name}" for name, expr in fields.items())
-        valid_sql = (
-            f"SELECT * FROM (SELECT {projection} FROM {d.table} AS h) "
-            "WHERE isfinite(started) AND isfinite(ended) AND ended > started"
-        )
-        origin_rows = self.cur.execute(
-            f"""
+        with operation("chart", log=self.a.log, chart=self.cid, type="gantt"):
+            fields = self.gantt_columns(d, gantt)
+            projection = ", ".join(f"{expr} AS {name}" for name, expr in fields.items())
+            valid_sql = (
+                f"SELECT * FROM (SELECT {projection} FROM {d.table} AS h) "
+                "WHERE isfinite(started) AND isfinite(ended) AND ended > started"
+            )
+            origin_rows = self.cur.execute(
+                f"""
             SELECT row_id, lot, source, started
             FROM ({valid_sql}) WHERE row_id IN (SELECT unnest(?::BIGINT[]))
             AND lot IS NOT NULL
             """,
-            [[int(row_id) for row_id in ids]],
-        ).fetchall()
-        origins = {
-            str(row_id): self.gantt_origin(row_id, lot, source, started)
-            for row_id, lot, source, started in origin_rows
-        }
-        if len(origins) != len(ids) or len(
-            {item["lot_key"] for item in origins.values()}
-        ) != len(ids):
-            raise ChartError("履歴ガントの起点はロットごとに1件指定してください")
-        result["origins"] = [origins[row_id] for row_id in ids]
+                [[int(row_id) for row_id in ids]],
+            ).fetchall()
+            origins = {
+                str(row_id): self.gantt_origin(row_id, lot, source, started)
+                for row_id, lot, source, started in origin_rows
+            }
+            if len(origins) != len(ids) or len(
+                {item["lot_key"] for item in origins.values()}
+            ) != len(ids):
+                raise ChartError("履歴ガントの起点はロットごとに1件指定してください")
+            result["origins"] = [origins[row_id] for row_id in ids]
 
-        equipment_order = col.name_order_sql("equipment", d.types[gantt["equipment"]])
-        # 起点ごとに順位を決めた後で期間と設備の条件を適用する。
-        rows = self.cur.execute(
-            f"""
+            equipment_order = col.name_order_sql(
+                "equipment", d.types[gantt["equipment"]]
+            )
+            # 起点ごとに順位を決めた後で期間と設備の条件を適用する。
+            rows = self.cur.execute(
+                f"""
             WITH valid AS NOT MATERIALIZED ({valid_sql}),
             origins AS MATERIALIZED (
                 SELECT row_id, lot, source FROM valid
@@ -1442,47 +1450,47 @@ class _Query:
             WHERE v.started < ? AND v.ended > ?
             ORDER BY v.started, v.ended, l.lane, v.row_id
             """,
-            [
-                [int(row_id) for row_id in ids],
-                int(gantt.get("history_count", GANTT_DEFAULT_HISTORY_COUNT)),
-                last,
-                first,
-                last,
-                first,
-            ],
-        ).fetchall()
-        equipment = {lane: value for lane, value, *_ in rows}
-        result["lanes"] = [
-            {
-                "value": to_json_value(equipment[lane]),
-                "label": label_of(equipment[lane]),
-            }
-            for lane in sorted(equipment)
-        ]
-        for lane, value, row_id, lot, source, started, ended, rank in rows:
-            origin = self.gantt_origin(row_id, lot, source, started)
-            actual_end = to_json_value(ended)
-            result["intervals"].append(
+                [
+                    [int(row_id) for row_id in ids],
+                    int(gantt.get("history_count", GANTT_DEFAULT_HISTORY_COUNT)),
+                    last,
+                    first,
+                    last,
+                    first,
+                ],
+            ).fetchall()
+            equipment = {lane: value for lane, value, *_ in rows}
+            result["lanes"] = [
                 {
-                    **origin,
-                    "lane": lane - 1,
-                    "start": to_json_value(max(first, started)),
-                    "end": to_json_value(min(last, ended)),
-                    "actual_end": actual_end,
-                    "series": None,
-                    "rank": rank,
-                    "hover": [
-                        label_of(value),
-                        origin["lot_label"],
-                        origin["actual_start"],
-                        actual_end,
-                        origin["source_label"] or "",
-                        f"−{rank}" if rank is not None else "",
-                    ],
+                    "value": to_json_value(equipment[lane]),
+                    "label": label_of(equipment[lane]),
                 }
-            )
-        result["empty"] = not rows
-        return result
+                for lane in sorted(equipment)
+            ]
+            for lane, value, row_id, lot, source, started, ended, rank in rows:
+                origin = self.gantt_origin(row_id, lot, source, started)
+                actual_end = to_json_value(ended)
+                result["intervals"].append(
+                    {
+                        **origin,
+                        "lane": lane - 1,
+                        "start": to_json_value(max(first, started)),
+                        "end": to_json_value(min(last, ended)),
+                        "actual_end": actual_end,
+                        "series": None,
+                        "rank": rank,
+                        "hover": [
+                            label_of(value),
+                            origin["lot_label"],
+                            origin["actual_start"],
+                            actual_end,
+                            origin["source_label"] or "",
+                            f"−{rank}" if rank is not None else "",
+                        ],
+                    }
+                )
+            result["empty"] = not rows
+            return result
 
     def run_gantt(self) -> dict[str, Any]:
         cid = self.cid
@@ -1538,46 +1546,47 @@ class _Query:
                 result["range"] = [to_json_value(dt) for dt in bounds]
         if d.rows == 0:
             return result
-        where, params = self.where(
-            [cd for cd in conditions if cd.kind == "values"], cid, "h"
-        )
-        rows = self.gantt_rows(
-            d, gantt, lane, color, hover_columns, where, params, bounds
-        )
-        invalid, omitted_lanes, omitted_intervals = rows[0][:3]
-        if invalid:
-            notes.append(f"表示できない {invalid} 行を除外")
-        if omitted_lanes:
-            notes.append(f"他 {omitted_lanes} レーンを省略")
-        if omitted_intervals:
-            notes.append(
-                f"他 {omitted_intervals} 区間を省略。期間や選択条件で絞り込めます"
+        with operation("chart", log=self.a.log, chart=cid, type="gantt"):
+            where, params = self.where(
+                [cd for cd in conditions if cd.kind == "values"], cid, "h"
             )
-        picked = [row for row in rows if row[3] is not None]
-        lane_values = {row[3]: row[4] for row in picked}
-        order = sorted(lane_values)
-        indexes = {rank: index for index, rank in enumerate(order)}
-        result["lanes"] = [
-            {
-                "value": to_json_value(lane_values[rank]),
-                "label": label_of(lane_values[rank]),
-            }
-            for rank in order
-        ]
-        result["intervals"] = [
-            {
-                "lane": indexes[rank],
-                "start": to_json_value(start),
-                "end": to_json_value(end),
-                "series": to_json_value(series_value),
-                "hover": [label_of(value) for value in hover],
-                "actual_end": to_json_value(actual_end),
-                **self.gantt_origin(row_id, lot, source, actual_start),
-            }
-            for _, _, _, rank, _, start, end, series_value, row_id, lot, source, actual_start, actual_end, *hover in picked
-        ]
-        result["empty"] = not picked
-        return result
+            rows = self.gantt_rows(
+                d, gantt, lane, color, hover_columns, where, params, bounds
+            )
+            invalid, omitted_lanes, omitted_intervals = rows[0][:3]
+            if invalid:
+                notes.append(f"表示できない {invalid} 行を除外")
+            if omitted_lanes:
+                notes.append(f"他 {omitted_lanes} レーンを省略")
+            if omitted_intervals:
+                notes.append(
+                    f"他 {omitted_intervals} 区間を省略。期間や選択条件で絞り込めます"
+                )
+            picked = [row for row in rows if row[3] is not None]
+            lane_values = {row[3]: row[4] for row in picked}
+            order = sorted(lane_values)
+            indexes = {rank: index for index, rank in enumerate(order)}
+            result["lanes"] = [
+                {
+                    "value": to_json_value(lane_values[rank]),
+                    "label": label_of(lane_values[rank]),
+                }
+                for rank in order
+            ]
+            result["intervals"] = [
+                {
+                    "lane": indexes[rank],
+                    "start": to_json_value(start),
+                    "end": to_json_value(end),
+                    "series": to_json_value(series_value),
+                    "hover": [label_of(value) for value in hover],
+                    "actual_end": to_json_value(actual_end),
+                    **self.gantt_origin(row_id, lot, source, actual_start),
+                }
+                for _, _, _, rank, _, start, end, series_value, row_id, lot, source, actual_start, actual_end, *hover in picked
+            ]
+            result["empty"] = not picked
+            return result
 
     def gantt_rows(
         self,

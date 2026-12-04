@@ -9,7 +9,10 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import sys
 import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -46,6 +49,23 @@ def read_json(path: str | Path) -> Any:
     """
     text = Path(path).read_text(encoding="utf-8")
     return json.loads(text, object_pairs_hook=_no_duplicates)
+
+
+@contextmanager
+def exclusive_file_lock(path: Path) -> Iterator[None]:
+    """同じパスを使うプロセス間で排他する。"""
+    # ロックファイルは残す。同じパスで別々のファイルをロックする競合を避ける。
+    with path.open("a+b") as lock:
+        if sys.platform == "win32":
+            import msvcrt
+
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
 
 
 def connect_duckdb(

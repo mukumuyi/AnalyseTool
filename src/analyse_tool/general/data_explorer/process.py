@@ -7,6 +7,7 @@ design.md「起動時の処理」2。各段で誤りがあれば、その段の�
 from __future__ import annotations
 
 import re
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -18,6 +19,7 @@ from analyse_tool.general.data_explorer.io import (
     describe_parquet,
     load_parquet_table,
 )
+from analyse_tool.general.data_explorer.work_log import operation
 
 _TIMESTAMP_VARIANTS = (
     "TIMESTAMP_NS",
@@ -75,43 +77,57 @@ def _apply_computed_and_filter(
 ) -> bool:
     """計算列を定義順に1つずつ足し、その後に行の絞り込みを当てる。成功したら True。"""
     current = src_table
-    for i, item in enumerate(ds.get("computed", []) or []):
-        cname, expr = item["name"], item["expr"]
-        # DuckDB の識別子は大文字小文字を区別しないので、比べるときも区別しない
-        existing = {c.lower() for c, _ in _describe(con, current)}
-        if cname.lower() in existing:
-            errors.append(f"データ {name}: 計算列 {cname} は既にある列と同じ名前です")
-            return False
-        work = f"{final_table}_c{i}"
-        try:
-            con.execute(
-                f"CREATE TABLE {work} AS SELECT *, ({expr}) AS {col.quote_ident(cname)} FROM {current}"
-            )
-        except duckdb.Error as e:
-            errors.append(f"データ {name}: 計算列 {cname} を作れません: {e}")
-            con.execute(f"DROP TABLE IF EXISTS {work}")
-            return False
-        if current != src_table:
-            con.execute(f"DROP TABLE {current}")
-        current = work
+    computed = ds.get("computed")
+    if computed:
+        with operation("computed", dataset=name, errors=errors) as work_log:
+            for i, item in enumerate(computed):
+                cname, expr = item["name"], item["expr"]
+                # DuckDB の識別子は大文字小文字を区別しないので、比べるときも区別しない
+                existing = {c.lower() for c, _ in _describe(con, current)}
+                if cname.lower() in existing:
+                    errors.append(
+                        f"データ {name}: 計算列 {cname} は既にある列と同じ名前です"
+                    )
+                    return False
+                work = f"{final_table}_c{i}"
+                try:
+                    con.execute(
+                        f"CREATE TABLE {work} AS SELECT *, ({expr}) AS {col.quote_ident(cname)} FROM {current}"
+                    )
+                except duckdb.Error as e:
+                    work_log.fail(e)
+                    errors.append(f"データ {name}: 計算列 {cname} を作れません: {e}")
+                    con.execute(f"DROP TABLE IF EXISTS {work}")
+                    return False
+                if current != src_table:
+                    con.execute(f"DROP TABLE {current}")
+                current = work
     flt = ds.get("filter")
     if flt:
-        try:
-            select = f"SELECT * FROM {current} WHERE ({flt})"
-            if ds.get("union") and ds.get("lot") and ds.get("order"):
-                cols = [c for c, _ in _describe(con, current)]
-                partition = [ds["source_column"], *ds["lot"]]
-                order = ds["order"]
-                if all(c in cols for c in [*partition, *order]):
-                    # 結合結果は別の結合元にならない。行条件を当てたまま最終表へ書ける。
-                    select = _step_select(f"({select})", cols, partition, order)
-            con.execute(f"CREATE TABLE {final_table} AS {select}")
-        except duckdb.Error as e:
-            errors.append(f"データ {name}: 絞り込み {flt} を当てられません: {e}")
-            con.execute(f"DROP TABLE IF EXISTS {final_table}")
-            return False
-        if current != src_table:
-            con.execute(f"DROP TABLE {current}")
+        with operation("filter", dataset=name) as work_log:
+            try:
+                with ExitStack() as stack:
+                    select = f"SELECT * FROM {current} WHERE ({flt})"
+                    if ds.get("union") and ds.get("lot") and ds.get("order"):
+                        cols = [c for c, _ in _describe(con, current)]
+                        partition = [ds["source_column"], *ds["lot"]]
+                        order = ds["order"]
+                        if all(c in cols for c in [*partition, *order]):
+                            # 結合結果は別の結合元にならない。行条件を当てたまま最終表へ書ける。
+                            stack.enter_context(
+                                operation(
+                                    "sequence", dataset=name, combined_with="filter"
+                                )
+                            )
+                            select = _step_select(f"({select})", cols, partition, order)
+                    con.execute(f"CREATE TABLE {final_table} AS {select}")
+            except duckdb.Error as e:
+                work_log.fail(e)
+                errors.append(f"データ {name}: 絞り込み {flt} を当てられません: {e}")
+                con.execute(f"DROP TABLE IF EXISTS {final_table}")
+                return False
+            if current != src_table:
+                con.execute(f"DROP TABLE {current}")
     else:
         con.execute(f"ALTER TABLE {current} RENAME TO {final_table}")
     return True
@@ -147,70 +163,74 @@ def _load_base(
     for name, ds in cfg.datasets.items():
         if ds.get("union") is not None:
             continue
-        path = cfg.dataset_path(name)
-        if not path.exists():
-            errors.append(f"データ {name}: ファイル {path} が見つかりません")
-            continue
-        try:
-            columns = describe_parquet(con, str(path))
-        except duckdb.Error as e:
-            errors.append(
-                f"データ {name}: ファイル {path} を Parquet として読めません: {e}"
-            )
-            continue
-        bad = [c for c, _ in columns if c.startswith("__")]
-        if bad:
-            errors.append(
-                f"データ {name}: 列名 {', '.join(bad)} は __ で始まるため使えません（ファイル {path}）"
-            )
-            continue
-        selected = ds.get("compact_datetime_columns", [])
-        source_types = dict(columns)
-        column_errors = []
-        for column in selected:
-            type_name = source_types.get(column)
-            if type_name is None:
-                column_errors.append(
-                    f"データ {name}: 日時変換の列 {column} がありません"
+        with operation("parquet", dataset=name, errors=errors) as work_log:
+            path = cfg.dataset_path(name)
+            if not path.exists():
+                errors.append(f"データ {name}: ファイル {path} が見つかりません")
+                continue
+            try:
+                columns = describe_parquet(con, str(path))
+            except duckdb.Error as e:
+                work_log.fail(e)
+                errors.append(
+                    f"データ {name}: ファイル {path} を Parquet として読めません: {e}"
                 )
-            elif type_name != "VARCHAR" and not col.is_integer(type_name):
-                column_errors.append(
-                    f"データ {name}: 日時変換の列 {column} は文字列か整数にしてください（{type_name}）"
+                continue
+            bad = [c for c, _ in columns if c.startswith("__")]
+            if bad:
+                errors.append(
+                    f"データ {name}: 列名 {', '.join(bad)} は __ で始まるため使えません（ファイル {path}）"
                 )
-        if column_errors:
-            errors.extend(column_errors)
-            continue
-        raw = f"raw_{tables[name]}"
-        try:
-            projection = _select_list(columns, set(selected))
-            projection += f", row_number() OVER () AS {INPUT_ORDER}"
-            lot, order = ds.get("lot"), ds.get("order")
-            if (
-                lot
-                and order
-                and not (ds.get("computed") or ds.get("filter"))
-                and all(c in source_types for c in [*lot, *order])
-            ):
-                # 入力にそのまま作業順を付けられる場合は、一度だけ書き出す。
-                select = _step_select(
-                    f"(SELECT {projection} FROM read_parquet(?))",
-                    list(source_types),
-                    lot,
-                    order,
-                    input_order_is_unique=True,
-                )
-                con.execute(f"CREATE TABLE {raw} AS {select}", [str(path)])
-                rows = _count(con, raw)
-            else:
-                rows = load_parquet_table(con, raw, str(path), projection)
-        except duckdb.Error as e:
-            errors.append(f"データ {name}: ファイル {path} を読めません: {e}")
-            continue
-        if rows == 0:
-            errors.append(f"データ {name}: ファイル {path} は0行です")
-            con.execute(f"DROP TABLE {raw}")
-            continue
-        raws[name] = raw
+                continue
+            selected = ds.get("compact_datetime_columns", [])
+            source_types = dict(columns)
+            column_errors = []
+            for column in selected:
+                type_name = source_types.get(column)
+                if type_name is None:
+                    column_errors.append(
+                        f"データ {name}: 日時変換の列 {column} がありません"
+                    )
+                elif type_name != "VARCHAR" and not col.is_integer(type_name):
+                    column_errors.append(
+                        f"データ {name}: 日時変換の列 {column} は文字列か整数にしてください（{type_name}）"
+                    )
+            if column_errors:
+                errors.extend(column_errors)
+                continue
+            raw = f"raw_{tables[name]}"
+            try:
+                projection = _select_list(columns, set(selected))
+                projection += f", row_number() OVER () AS {INPUT_ORDER}"
+                lot, order = ds.get("lot"), ds.get("order")
+                if (
+                    lot
+                    and order
+                    and not (ds.get("computed") or ds.get("filter"))
+                    and all(c in source_types for c in [*lot, *order])
+                ):
+                    # 入力にそのまま作業順を付けられる場合は、一度だけ書き出す。
+                    with operation("sequence", dataset=name, combined_with="parquet"):
+                        select = _step_select(
+                            f"(SELECT {projection} FROM read_parquet(?))",
+                            list(source_types),
+                            lot,
+                            order,
+                            input_order_is_unique=True,
+                        )
+                        con.execute(f"CREATE TABLE {raw} AS {select}", [str(path)])
+                    rows = _count(con, raw)
+                else:
+                    rows = load_parquet_table(con, raw, str(path), projection)
+            except duckdb.Error as e:
+                work_log.fail(e)
+                errors.append(f"データ {name}: ファイル {path} を読めません: {e}")
+                continue
+            if rows == 0:
+                errors.append(f"データ {name}: ファイル {path} は0行です")
+                con.execute(f"DROP TABLE {raw}")
+                continue
+            raws[name] = raw
     if errors:
         raise ConfigError(errors)
     return raws
@@ -417,20 +437,22 @@ def build_tables(
             continue
         if any(src not in finals for src in ds["union"]):
             continue
-        # 作業順を付けない結合の行順は、浮動小数点の集計にも影響する。
-        contiguous_order = (
-            bool(ds.get("lot") and ds.get("order"))
-            and all(
-                not (
-                    cfg.datasets[src].get("computed") or cfg.datasets[src].get("filter")
+        with operation("union", dataset=name, errors=errors):
+            # 作業順を付けない結合の行順は、浮動小数点の集計にも影響する。
+            contiguous_order = (
+                bool(ds.get("lot") and ds.get("order"))
+                and all(
+                    not (
+                        cfg.datasets[src].get("computed")
+                        or cfg.datasets[src].get("filter")
+                    )
+                    for src in ds["union"]
                 )
-                for src in ds["union"]
+                and not _union_observes_input_order(con, ds)
             )
-            and not _union_observes_input_order(con, ds)
-        )
-        union_raw = _build_union(
-            con, name, ds, finals, errors, f"raw_{tables[name]}", contiguous_order
-        )
+            union_raw = _build_union(
+                con, name, ds, finals, errors, f"raw_{tables[name]}", contiguous_order
+            )
         if union_raw is None:
             continue
         raw = union_raw
@@ -444,62 +466,67 @@ def build_tables(
     # ロットの列・作業順の列（全てのデータができてから隠し列を足す）
     result: dict[str, Dataset] = {}
     for name, table in finals.items():
-        ds = cfg.datasets[name]
-        described = _describe(con, table)
-        columns = _visible_columns(described)
-        types = dict(columns)
-        lot, order = ds.get("lot"), ds.get("order", [])
-        flow_columns = None
-        if (product := ds.get("flow_product")) is not None:
-            sequence = order[0]
-            product_type, sequence_type = types.get(product), types.get(sequence)
-            validation_start = len(errors)
-            if product_type is None or not col.is_allowed(product_type):
-                errors.append(
-                    f"データ {name}: 製品列 {product} が使えません（flow_product）"
-                )
-            if sequence_type is None or not col.is_integer(sequence_type):
-                errors.append(
-                    f"データ {name}: 作業順列 {sequence} は整数列を指定してください（order）"
-                )
-            if len(errors) != validation_start:
-                continue
-            flow_columns = (product, sequence)
-        has_steps = False
-        if lot and order:
-            missing = [c for c in [*lot, *order] if c not in types]
-            if missing:
-                errors.append(
-                    f"データ {name}: ロット・作業順の列 {', '.join(missing)} がありません"
-                )
-            else:
-                partition = ([ds["source_column"]] if ds.get("union") else []) + list(
-                    lot
-                )
-                if not any(c == "__pos" for c, _ in described):
-                    _add_step_columns(con, table, partition, list(order))
-                has_steps = True
-        result[name] = Dataset(
-            name=name,
-            table=table,
-            columns=columns,
-            rows=_count(con, table),
-            has_steps=has_steps,
-            flow_columns=flow_columns,
-            source_column=ds.get("source_column") if ds.get("union") else None,
-            input_order=INPUT_ORDER,
-            sequence_column=order[0]
-            if len(order) == 1 and order[0] in types and col.is_allowed(types[order[0]])
-            else None,
-        )
+        with operation("dataset_metadata", dataset=name, errors=errors):
+            ds = cfg.datasets[name]
+            described = _describe(con, table)
+            columns = _visible_columns(described)
+            types = dict(columns)
+            lot, order = ds.get("lot"), ds.get("order", [])
+            flow_columns = None
+            if (product := ds.get("flow_product")) is not None:
+                sequence = order[0]
+                product_type, sequence_type = types.get(product), types.get(sequence)
+                validation_start = len(errors)
+                if product_type is None or not col.is_allowed(product_type):
+                    errors.append(
+                        f"データ {name}: 製品列 {product} が使えません（flow_product）"
+                    )
+                if sequence_type is None or not col.is_integer(sequence_type):
+                    errors.append(
+                        f"データ {name}: 作業順列 {sequence} は整数列を指定してください（order）"
+                    )
+                if len(errors) != validation_start:
+                    continue
+                flow_columns = (product, sequence)
+            has_steps = False
+            if lot and order:
+                missing = [c for c in [*lot, *order] if c not in types]
+                if missing:
+                    errors.append(
+                        f"データ {name}: ロット・作業順の列 {', '.join(missing)} がありません"
+                    )
+                else:
+                    partition = (
+                        [ds["source_column"]] if ds.get("union") else []
+                    ) + list(lot)
+                    if not any(c == "__pos" for c, _ in described):
+                        with operation("sequence", dataset=name):
+                            _add_step_columns(con, table, partition, list(order))
+                    has_steps = True
+            result[name] = Dataset(
+                name=name,
+                table=table,
+                columns=columns,
+                rows=_count(con, table),
+                has_steps=has_steps,
+                flow_columns=flow_columns,
+                source_column=ds.get("source_column") if ds.get("union") else None,
+                input_order=INPUT_ORDER,
+                sequence_column=order[0]
+                if len(order) == 1
+                and order[0] in types
+                and col.is_allowed(types[order[0]])
+                else None,
+            )
     if errors:
         raise ConfigError(errors)
 
     # 値の種類の数え上げ（色分けの候補・色の割り当て・差を選べるか）
     for d in result.values():
-        for cname, type_name in d.columns:
-            if col.is_allowed(type_name):
-                d.color_values[cname] = count_color_values(
-                    con, d.table, cname, type_name
-                )
+        with operation("color_values", dataset=d.name):
+            for cname, type_name in d.columns:
+                if col.is_allowed(type_name):
+                    d.color_values[cname] = count_color_values(
+                        con, d.table, cname, type_name
+                    )
     return result

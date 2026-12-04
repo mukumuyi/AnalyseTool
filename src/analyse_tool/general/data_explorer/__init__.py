@@ -33,6 +33,12 @@ from analyse_tool.general.data_explorer.config import (
 from analyse_tool.general.data_explorer.io import close_duckdb, read_json, save_json
 from analyse_tool.general.data_explorer.io import open_temporary_duckdb as _open_duckdb
 from analyse_tool.general.data_explorer.process import Dataset, build_tables
+from analyse_tool.general.data_explorer.work_log import (
+    LogWriteError,
+    WorkLog,
+    activate,
+    operation,
+)
 
 __all__ = ["ConfigError", "Explorer", "create_explorer", "main"]
 
@@ -161,14 +167,10 @@ def _port_in_use(e: OSError) -> bool:
 
 def main(argv: list[str] | None = None) -> int:
     """引数を読み、起動する。起動時の誤りは標準エラーに出して 1 を返す（argparse の誤りは SystemExit(2)）。"""
-    from analyse_tool.general.data_explorer.server import bind_server, server_url
-
     args = parse_args(argv)
     if args.make_sample is not None:
         return _run_make_sample(args.make_sample)
     _install_sigterm_handler()
-    explorer: Explorer | None = None
-    server = None
     try:
         try:
             cfg = load_config(args.config)
@@ -176,15 +178,38 @@ def main(argv: list[str] | None = None) -> int:
             _print_errors(e.messages)
             return 1
         try:
-            server = bind_server(args.port)
-        except OSError as e:
-            if _port_in_use(e):
-                _print_errors([f"ポート {args.port} は使用中です"])
-            else:
-                _print_errors([f"ポート {args.port} で待ち受けられません: {e}"])
+            log = WorkLog(cfg.log_dir)
+        except (OSError, ValueError) as e:
+            _print_errors([f"ログ出力先 {cfg.log_dir} を準備できません: {e}"])
             return 1
         try:
-            explorer = build_explorer(cfg)
+            with activate(log):
+                return _run_server(cfg, args.port)
+        except LogWriteError as e:
+            _print_errors([f"ログ出力先 {cfg.log_dir} に作業ログを書き込めません: {e}"])
+            return 1
+    except KeyboardInterrupt:
+        return 0
+
+
+def _run_server(cfg: ExplorerConfig, port: int) -> int:
+    from analyse_tool.general.data_explorer.server import bind_server, server_url
+
+    explorer: Explorer | None = None
+    server = None
+    try:
+        try:
+            with operation("bind", port=str(port), require_output=True):
+                server = bind_server(port)
+        except OSError as e:
+            if _port_in_use(e):
+                _print_errors([f"ポート {port} は使用中です"])
+            else:
+                _print_errors([f"ポート {port} で待ち受けられません: {e}"])
+            return 1
+        try:
+            with operation("startup"):
+                explorer = build_explorer(cfg)
         except ConfigError as e:
             _print_errors(e.messages)
             return 1

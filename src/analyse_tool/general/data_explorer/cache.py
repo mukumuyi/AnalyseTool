@@ -9,10 +9,8 @@ import os
 import re
 import shutil
 import stat
-import sys
 import tempfile
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, fields
 from datetime import date, datetime
 from decimal import Decimal
@@ -30,6 +28,7 @@ from analyse_tool.general.data_explorer.config import (
 from analyse_tool.general.data_explorer.io import (
     close_duckdb,
     connect_duckdb,
+    exclusive_file_lock,
     open_temporary_duckdb,
 )
 from analyse_tool.general.data_explorer.process import (
@@ -37,6 +36,7 @@ from analyse_tool.general.data_explorer.process import (
     Dataset,
     build_tables,
 )
+from analyse_tool.general.data_explorer.work_log import operation
 
 # 加工済みテーブル・メタ情報の互換性を変える場合はこの番号を更新する。
 _CACHE_VERSION = 1
@@ -263,30 +263,17 @@ def _open_cached(target: Path, cfg: ExplorerConfig, fingerprint: str) -> _Opened
             close_duckdb(con, tmpdir)
 
 
-@contextmanager
-def _publish_lock(path: Path) -> Iterator[None]:
-    # ロックファイルは残す。同じパスで別々のファイルをロックする競合を避ける。
-    with path.open("a+b") as lock:
-        if sys.platform == "win32":
-            import msvcrt
-
-            lock.seek(0)
-            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
-        else:
-            import fcntl
-
-            fcntl.flock(lock, fcntl.LOCK_EX)
-        yield
-
-
 def _publish(
     source: Path, target: Path, cfg: ExplorerConfig, inputs: _Inputs
 ) -> _Opened | None:
     try:
-        with tempfile.TemporaryDirectory(prefix="publish_", dir=target.parent) as stage:
+        with (
+            operation("cache_publish"),
+            tempfile.TemporaryDirectory(prefix="publish_", dir=target.parent) as stage,
+        ):
             candidate = Path(stage) / _DB_NAME
             _link_or_copy(source, candidate)
-            with _publish_lock(target.parent / ".publish.lock"):
+            with exclusive_file_lock(target.parent / ".publish.lock"):
                 _verify_inputs(cfg, inputs)
                 # 先に完了した起動がある場合は、random() などを含めて同じ結果を使う。
                 cached = _open_cached(target, cfg, inputs.fingerprint)
@@ -307,16 +294,20 @@ def validate_charts(
     cfg: ExplorerConfig, con: duckdb.DuckDBPyConnection, datasets: dict[str, Dataset]
 ) -> None:
     """加工済みの列で今回のグラフ設定を検査する。"""
-    errors = check_charts(cfg, {name: d.columns for name, d in datasets.items()}, con)
-    if errors:
-        raise ConfigError(errors)
+    with operation("chart_validation"):
+        errors = check_charts(
+            cfg, {name: d.columns for name, d in datasets.items()}, con
+        )
+        if errors:
+            raise ConfigError(errors)
 
 
 def _reuse(opened: _Opened, cfg: ExplorerConfig, inputs: _Inputs) -> _Opened:
     con, tmpdir, datasets = opened
     try:
-        validate_charts(cfg, con, datasets)
-        _verify_inputs(cfg, inputs)
+        with operation("cache_reuse"):
+            validate_charts(cfg, con, datasets)
+            _verify_inputs(cfg, inputs)
     except BaseException:
         close_duckdb(con, tmpdir)
         raise
@@ -326,9 +317,10 @@ def _reuse(opened: _Opened, cfg: ExplorerConfig, inputs: _Inputs) -> _Opened:
 
 def _build(target: Path, cfg: ExplorerConfig, inputs: _Inputs) -> _Opened:
     try:
-        target.parent.mkdir(mode=0o700, exist_ok=True)
-        parent = None if os.environ.get("TMPDIR") else target.parent
-        con, tmpdir = open_temporary_duckdb(parent)
+        with operation("duckdb_init"):
+            target.parent.mkdir(mode=0o700, exist_ok=True)
+            parent = None if os.environ.get("TMPDIR") else target.parent
+            con, tmpdir = open_temporary_duckdb(parent)
         publish = True
     except OSError as e:
         if (
@@ -340,7 +332,8 @@ def _build(target: Path, cfg: ExplorerConfig, inputs: _Inputs) -> _Opened:
             f"DuckDB キャッシュを永続化できないため、一時 DB を使います: {e}",
             flush=True,
         )
-        con, tmpdir = open_temporary_duckdb()
+        with operation("duckdb_init", mode="temporary"):
+            con, tmpdir = open_temporary_duckdb()
         publish = False
 
     try:
@@ -369,8 +362,9 @@ def open_or_build(cfg: ExplorerConfig) -> _Opened:
     """加工済み DB を再利用し、入力が変わったときだけ作り直す。"""
     target = cfg.path.parent / f".{cfg.path.name}.data_explorer" / _DB_NAME
     try:
-        inputs = _read_inputs(cfg)
-        cached = _open_cached(target, cfg, inputs.fingerprint)
+        with operation("cache_lookup"):
+            inputs = _read_inputs(cfg)
+            cached = _open_cached(target, cfg, inputs.fingerprint)
         if cached is not None:
             return _reuse(cached, cfg, inputs)
         try:
@@ -384,7 +378,8 @@ def open_or_build(cfg: ExplorerConfig) -> _Opened:
             )
         else:
             print("加工済み DuckDB キャッシュを作成します", flush=True)
-        return _build(target, cfg, inputs)
+        with operation("cache_rebuild" if rebuilding else "cache_build"):
+            return _build(target, cfg, inputs)
     except (duckdb.Error, OSError) as e:
         if isinstance(e.__cause__, KeyboardInterrupt):
             raise KeyboardInterrupt from e
