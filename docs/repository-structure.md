@@ -86,7 +86,7 @@ AnalyseTool/
 | `docs/glossary/` | ユビキタス言語。全プロジェクト横断の用語（`common.md`）とプロジェクト固有の用語（`<プロジェクト名>.md`）に分ける |
 | `docs/templates/` | テンプレートの置き場。永続的ドキュメントの空テンプレートとツール説明資料のテンプレート（`tool-doc.md`）をまとめる |
 | `.steering/` | 作業単位ドキュメント（今回の要求・設計・タスクリスト） |
-| `.claude/` | Claude Code のスキル・フック・設定。開発プロセス（`docs/development-process.md`）を動かす道具 |
+| `.claude/` | Claude Code のスキル・スクリプト。開発プロセス（`docs/development-process.md`）を動かす道具 |
 
 「プロジェクト」の境界は、扱うデータ（テーブル群）と業務ドメインで決める
 （例: 顧客・注文データを扱う分析群なら`sales`のようにまとめる）。現時点では
