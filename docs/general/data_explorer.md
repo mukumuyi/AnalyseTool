@@ -53,6 +53,29 @@
 出力先は起動時に作成し、書き込めない場合は起動エラーを表示します。
 ファイルは 5 MiB を目安に切り替え、現行のファイルに加えて直近3世代を保持します。
 
+### 性能を計測する
+
+設定 JSON の最上位に `"performance_timing": true` を追加して再起動します。既定は `false` です。通常どおりグラフを開き、直近作業ガントを調べるときは通常ガントで起点のバーを選択してください。
+
+サーバーの計測結果は設定ファイルの隣に JSON Lines 形式で保存されます。たとえば `explorer.json` なら `.explorer.json.performance.jsonl` で、起動時に出力先が表示されます。1ファイルは最大10 MiBで、過去2ファイルを保持します。出力できない場合はターミナルに理由を表示して通常の処理を続けます。
+
+| 記録 | 計測範囲 |
+| --- | --- |
+| `startup.total` | 設定読み込み後の Explorer の準備全体 |
+| `startup.cache_build`、`startup.cache_rebuild`、`startup.cache_reuse` | 加工済み DuckDB の作成、再作成、再利用 |
+| その他の `startup.*` | Parquet 読み込み、計算列、絞り込み、結合、工程連番、グラフ検査 |
+| `chart.total` | グラフ集計の開始からサーバーの結果生成まで |
+| `gantt.intervals` | 通常ガントの SQL 実行と結果取得 |
+| `gantt.history_origins`、`gantt.history_intervals` | 直近作業ガントの起点取得、履歴集計それぞれの SQL 実行と結果取得 |
+| `gantt.response` | ブラウザの要求開始から JSON 読み取り完了まで |
+| `gantt.plotly` | ブラウザの `Plotly.react` 呼び出しから完了まで |
+
+ガント操作後にブラウザの開発者ツールでコンソールを開き、`[data_explorer timing]` で絞ります。コンソールにある `request_id` を JSONL で検索し、`elapsed_ms`（ミリ秒）を比較してください。たとえば `chart.total` の大部分を `gantt.history_intervals` が占める場合は履歴 SQL に、`gantt.plotly` が集計より長い場合は描画に時間がかかっています。
+
+`chart.total` には SQL の時間が、`gantt.response` にはサーバー処理の時間が含まれます。また、工程連番の `combined_with` は別の工程と同じ SQL で実行した印です。外側の工程の時間に含まれるため、これらを合算しないでください。起動時間を比較するときは `run_id` とキャッシュの作成・再利用を確認してください。
+
+計測ファイルには元データの値、要求本文、SQL 本文を含めません。計測を止めるには設定を `false` に戻して再起動します。蓄積済みの計測ファイルは、同じ設定を使うプロセスを終了してから削除できます。
+
 ### 加工済み DuckDB の保存と削除
 
 設定ファイルが `explorer.json` の場合、加工済み DB は設定ファイルと同じ場所にある
@@ -156,6 +179,7 @@ PYTHONPATH=src uv run python scripts/general/data_explorer.py --config "$out/exp
 
 | キー | 型・用途 | 省略時 |
 | --- | --- | --- |
+| `performance_timing` | 性能計測を有効にする真偽値 | `false` |
 | `datasets` | データ名をキーにしたオブジェクト。1つ以上 | 必須 |
 | `charts` | グラフIDをキーにしたオブジェクト。1つ以上 | 必須 |
 | `layout` | 各行に表示するグラフIDの配列を並べた配列。全IDをちょうど1回ずつ指定 | 必須 |

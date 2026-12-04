@@ -32,6 +32,7 @@ from analyse_tool.general.data_explorer.config import (
     with_defaults,
 )
 from analyse_tool.general.data_explorer.process import COLOR_LIMIT, Dataset
+from analyse_tool.general.data_explorer.timing import measure
 from analyse_tool.general.data_explorer.work_log import active_log, operation
 
 LINE_CATEGORY_LIMIT = 1000
@@ -1392,14 +1393,15 @@ class _Query:
                 f"SELECT * FROM (SELECT {projection} FROM {d.table} AS h) "
                 "WHERE isfinite(started) AND isfinite(ended) AND ended > started"
             )
-            origin_rows = self.cur.execute(
-                f"""
+            with measure("gantt.history_origins"):
+                origin_rows = self.cur.execute(
+                    f"""
             SELECT row_id, lot, source, started
             FROM ({valid_sql}) WHERE row_id IN (SELECT unnest(?::BIGINT[]))
             AND lot IS NOT NULL
             """,
-                [[int(row_id) for row_id in ids]],
-            ).fetchall()
+                    [[int(row_id) for row_id in ids]],
+                ).fetchall()
             origins = {
                 str(row_id): self.gantt_origin(row_id, lot, source, started)
                 for row_id, lot, source, started in origin_rows
@@ -1414,8 +1416,9 @@ class _Query:
                 "equipment", d.types[gantt["equipment"]]
             )
             # 起点ごとに順位を決めた後で期間と設備の条件を適用する。
-            rows = self.cur.execute(
-                f"""
+            with measure("gantt.history_intervals"):
+                rows = self.cur.execute(
+                    f"""
             WITH valid AS NOT MATERIALIZED ({valid_sql}),
             origins AS MATERIALIZED (
                 SELECT row_id, lot, source FROM valid
@@ -1450,15 +1453,15 @@ class _Query:
             WHERE v.started < ? AND v.ended > ?
             ORDER BY v.started, v.ended, l.lane, v.row_id
             """,
-                [
-                    [int(row_id) for row_id in ids],
-                    int(gantt.get("history_count", GANTT_DEFAULT_HISTORY_COUNT)),
-                    last,
-                    first,
-                    last,
-                    first,
-                ],
-            ).fetchall()
+                    [
+                        [int(row_id) for row_id in ids],
+                        int(gantt.get("history_count", GANTT_DEFAULT_HISTORY_COUNT)),
+                        last,
+                        first,
+                        last,
+                        first,
+                    ],
+                ).fetchall()
             equipment = {lane: value for lane, value, *_ in rows}
             result["lanes"] = [
                 {
@@ -1649,8 +1652,9 @@ class _Query:
             start = "CASE WHEN p.started IS NOT NULL THEN greatest(p.started, ?) END"
             end = "CASE WHEN p.ended IS NOT NULL THEN least(p.ended, ?) END"
             display_params = list(bounds)
-        return self.cur.execute(
-            f"""
+        with measure("gantt.intervals"):
+            return self.cur.execute(
+                f"""
             WITH candidates AS (
                 SELECT {lane_expr} AS lane_id, {fields_sql["started"]} AS started,
                        {fields_sql["ended"]} AS ended, {fields_sql["row_id"]} AS row_id,
@@ -1682,15 +1686,15 @@ class _Query:
             FROM stats AS s LEFT JOIN picked AS p ON TRUE
             ORDER BY p.started, p.ended, p.lane_rank, {result_order}
             """,
-            [
-                *params,
-                *range_params,
-                gantt["lane_limit"],
-                GANTT_INTERVAL_LIMIT,
-                GANTT_INTERVAL_LIMIT,
-                *display_params,
-            ],
-        ).fetchall()
+                [
+                    *params,
+                    *range_params,
+                    gantt["lane_limit"],
+                    GANTT_INTERVAL_LIMIT,
+                    GANTT_INTERVAL_LIMIT,
+                    *display_params,
+                ],
+            ).fetchall()
 
     # --- テーブル -------------------------------------------------------------
 

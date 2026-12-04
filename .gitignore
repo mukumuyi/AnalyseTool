@@ -21,3 +21,8 @@ wheels/
 
 # data_explorer の加工済み DuckDB キャッシュ
 .*.data_explorer/
+
+# data_explorer の性能計測
+.*.performance.jsonl
+.*.performance.jsonl.[12]
+.*.performance.lock

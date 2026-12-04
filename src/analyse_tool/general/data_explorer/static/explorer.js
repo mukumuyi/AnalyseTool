@@ -50,14 +50,24 @@ function valueKey(v) {
 function labelOf(v) {
   return v === null || v === undefined ? "(NULL)" : String(v);
 }
-async function post(url, body) {
+function logGanttTiming(requestId, stage, started) {
+  console.info("[data_explorer timing]", {
+    request_id: requestId, stage, elapsed_ms: performance.now() - started,
+  });
+}
+async function post(url, body, timing = null) {
+  const start = timing ? performance.now() : 0;
   const resp = await fetch(url, {
     method: "POST",
     headers: { "Content-Type": "application/json", "X-Explorer-Token": token },
     body: JSON.stringify(body),
   });
   if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-  return resp.json();
+  if (!timing) return resp.json();
+  const response = await resp.json();
+  timing.requestId = resp.headers.get("X-Explorer-Request-Id");
+  if (timing.requestId) logGanttTiming(timing.requestId, "gantt.response", start);
+  return response;
 }
 function pageMessage(text) {
   const box = document.getElementById("page-message");
@@ -113,8 +123,9 @@ function refresh(ids) {
     if (selected.length) {
       req.flow_selections = Object.fromEntries(selected.map(([ref, item]) => [ref, item.selection]));
     }
-    post("/api/chart", req)
-      .then((resp) => (mine === seq[id] ? draw(id, resp) : null))
+    const timing = meta.performance_timing && req.charts[id]?.type === "gantt" ? {} : null;
+    post("/api/chart", req, timing)
+      .then((resp) => (mine === seq[id] ? draw(id, resp, timing?.requestId) : null))
       .catch((e) => (mine === seq[id] ? draw(id, { error: `通信に失敗しました: ${e.message}` }) : null))
       .finally(() => {
         window.__explorerPending -= 1;
@@ -385,7 +396,7 @@ function showText(body, cls, text) {
   body.replaceChildren(el("div", { class: cls }, text));
 }
 
-function draw(id, resp) {
+function draw(id, resp, requestId = null) {
   const body = document.getElementById(`body-${id}`);
   const c = state.charts[id];
   // className を丸ごと書き換えると Plotly の js-plotly-plot も消えるので、種類のクラスだけを付け外しする
@@ -426,7 +437,7 @@ function draw(id, resp) {
     return;
   }
   if (resp.kind === "gantt") {
-    drawGantt(id, body, c, resp);
+    drawGantt(id, body, c, resp, requestId);
     return;
   }
   if (!body.classList.contains("js-plotly-plot")) {
@@ -760,7 +771,7 @@ function hideGanttResult(history) {
   });
 }
 
-async function renderGanttHistory(history, response, current) {
+async function renderGanttHistory(history, response, current, requestId) {
   const { lower, lowerDetails, id, colors, status } = history;
   if (!current()) return;
   lower.hidden = false;
@@ -774,7 +785,9 @@ async function renderGanttHistory(history, response, current) {
   figure.layout.xaxis.automargin = false;
   Object.assign(figure.layout.yaxis, { automargin: false, ticktext });
   const alreadyBound = lower.dataset.bound === "1";
+  const start = requestId ? performance.now() : 0;
   await window.Plotly.react(lower, figure.data, figure.layout, GANTT_PLOT_CONFIG);
+  if (requestId && current()) logGanttTiming(requestId, "gantt.plotly", start);
   if (!alreadyBound) {
     const bind = () => bindGanttPoints(lower, value => showGanttDetails(lowerDetails, value));
     lower.dataset.bound = "1";
@@ -814,7 +827,8 @@ function refreshGanttHistory(history) {
   history.lowerDetails.hidden = true;
   lower.style.visibility = "hidden";
   window.__explorerPending += 1;
-  post("/api/chart", request).then(async response => {
+  const timing = meta.performance_timing ? {} : null;
+  post("/api/chart", request, timing).then(async response => {
     if (!current()) return;
     if (response.error) throw new Error(response.error);
     if (response.empty) {
@@ -822,7 +836,8 @@ function refreshGanttHistory(history) {
       status.textContent = "表示期間内に対象作業がありません";
       return;
     }
-    const render = history.rendering.then(() => renderGanttHistory(history, response, current));
+    const render = history.rendering.then(() =>
+      renderGanttHistory(history, response, current, timing?.requestId));
     // Keep the queue usable after failure. Await the original promise to display the error.
     history.rendering = render.catch(() => {});
     await render;
@@ -848,7 +863,7 @@ function ganttClickedBar(plot, event) {
   return null;
 }
 
-function drawGantt(id, body, chart, resp) {
+function drawGantt(id, body, chart, resp, requestId) {
   const history = ganttHistories.get(id) ?? createGanttView(id, body);
   const { plot, details } = history;
   history.signature = ganttSignature(chart);
@@ -859,8 +874,10 @@ function drawGantt(id, body, chart, resp) {
   const showDetails = value => showGanttDetails(details, value);
   const figure = ganttFigure(id, chart, resp);
   plot.ganttFigure = figure;
+  const start = requestId ? performance.now() : 0;
   window.Plotly.react(plot, figure.data, figure.layout, { ...GANTT_PLOT_CONFIG, doubleClick: false }).then(() => {
     if (plot.ganttFigure !== figure || !plot.isConnected) return;
+    if (requestId) logGanttTiming(requestId, "gantt.plotly", start);
     if (plot.dataset.bound !== "1") {
       plot.dataset.bound = "1";
       plot.on("plotly_click", ev => {

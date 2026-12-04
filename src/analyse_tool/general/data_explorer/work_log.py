@@ -18,6 +18,7 @@ from uuid import uuid4
 
 from analyse_tool.general.data_explorer.config import ConfigError
 from analyse_tool.general.data_explorer.io import exclusive_file_lock
+from analyse_tool.general.data_explorer.timing import record_startup, startup_recording
 
 _MAX_BYTES = 5 * 1024**2
 _BACKUPS = 3
@@ -136,15 +137,18 @@ def operation(
 ) -> Iterator[Work]:
     log = log or active_log()
     work = Work()
-    if log is None:
+    timing = startup_recording(stage)
+    if log is None and timing is None:
         yield work
         return
 
-    labels = [f"stage={stage}", f"id={uuid4().hex}"]
-    labels.extend(f"{key}={_value(value)}" for key, value in fields.items())
-    details = " ".join(labels)
+    details = ""
+    if log is not None:
+        labels = [f"stage={stage}", f"id={uuid4().hex}"]
+        labels.extend(f"{key}={_value(value)}" for key, value in fields.items())
+        details = " ".join(labels)
+        log.write(f"START {details}", require_output=require_output)
     prior_errors = len(errors) if errors is not None else 0
-    log.write(f"START {details}", require_output=require_output)
     start = perf_counter()
     try:
         yield work
@@ -155,7 +159,10 @@ def operation(
         elapsed = perf_counter() - start
         if work.error is None and errors is not None and len(errors) > prior_errors:
             work.fail(ConfigError(errors[prior_errors:]))
-        result = "status=ok"
-        if work.error is not None:
-            result = f"status=error error_type={type(work.error).__name__} error={_value(str(work.error))}"
-        log.write(f"END {details} {result} elapsed={elapsed:.6f}s")
+        if timing is not None:
+            record_startup(timing, stage, elapsed, work.error is not None, fields)
+        if log is not None:
+            result = "status=ok"
+            if work.error is not None:
+                result = f"status=error error_type={type(work.error).__name__} error={_value(str(work.error))}"
+            log.write(f"END {details} {result} elapsed={elapsed:.6f}s")
