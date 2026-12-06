@@ -66,7 +66,7 @@ class Explorer:
         self.tmpdir = tmpdir
         self.datasets = datasets
         self.timing = timing
-        self.analyzer = Analyzer(con, datasets, cfg.series_order)
+        self.analyzer = Analyzer(con, datasets, cfg.series_order, cfg)
         self._lock = threading.Lock()
         self._closed = False
 
@@ -89,6 +89,17 @@ class Explorer:
                 "layout": [list(row) for row in self.cfg.layout],
                 "marks": dict(self.cfg.marks),
                 "series_order": dict(self.cfg.series_order),
+            },
+            "chart_references": {
+                target: {
+                    source: contract
+                    for (
+                        receiver,
+                        source,
+                    ), contract in config_mod.CHART_REFERENCES.items()
+                    if receiver == target
+                }
+                for target in config_mod.CHART_TYPES
             },
             "schema": {
                 name: [[c, t] for c, t in d.columns]

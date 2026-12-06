@@ -79,6 +79,7 @@ body {
 .settings summary { cursor: pointer; color: var(--text-secondary); font-size: 12px; }
 .settings-body { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: center; padding: 4px 0; font-size: 12px; }
 .settings-body label { display: inline-flex; gap: 4px; align-items: center; }
+.settings-body .gantt-range { flex-wrap: wrap; min-width: 0; }
 .settings-body select, .settings-body input { font-size: 12px; max-width: 14em; }
 .settings-body input[type="number"] { width: 4.5em; }
 .notes { font-size: 12px; color: var(--text-secondary); min-height: 0; }
@@ -88,7 +89,7 @@ body {
 .chart-body { height: 320px; position: relative; overflow: clip; }
 .chart-body.chart-pareto { height: 400px; }
 .chart-body.chart-table { height: auto; max-height: 360px; overflow: auto; }
-.chart-body.chart-gantt { height: auto; max-height: 660px; overflow: auto; }
+.chart-body.chart-gantt, .chart-body.chart-gantt_sel { height: auto; max-height: 660px; overflow: auto; }
 .gantt-plot { width: 100%; }
 .gantt-details {
   position: sticky;
