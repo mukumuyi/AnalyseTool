@@ -33,6 +33,7 @@ _STARTUP_STAGES = {
     "computed": "computed",
     "filter": "filter",
     "union": "union",
+    "sql": "sql",
     "sequence": "sequence",
     "dataset_metadata": "dataset_metadata",
     "color_values": "color_values",

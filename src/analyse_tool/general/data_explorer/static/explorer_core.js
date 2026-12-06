@@ -12,9 +12,20 @@ const FLOAT_TYPES = new Set(["FLOAT", "DOUBLE"]);
 const DATETIME_TYPES = new Set(["DATE", "TIMESTAMP"]);
 const MARKABLE = new Set(["bar", "line", "pareto"]);
 
-export function referenceAllowed(chart, source) {
-  return !!source && (MARKABLE.has(source.type) ||
-    (source.type === "flow" && chart.type === "table" && chart.data === source.data));
+export function isGantt(type) {
+  return type === "gantt" || type === "gantt_sel";
+}
+
+export function referenceAllowed(chart, source, meta) {
+  if (!source) return false;
+  if (meta?.chart_references) {
+    const contract = meta.chart_references[chart.type]?.[source.type];
+    return !!contract && (!contract.same_data || chart.data === source.data);
+  }
+  // 単体テストの最小メタ情報ではサーバーの契約表を省略できる。
+  if (chart.type === "gantt_sel") return isGantt(source.type) && chart.data === source.data;
+  return MARKABLE.has(source.type) ||
+    (source.type === "flow" && chart.type === "table" && chart.data === source.data);
 }
 export const GANTT_DEFAULT_LANE_LIMIT = 20;
 export const GANTT_DEFAULT_HISTORY_COUNT = 5;
@@ -27,7 +38,11 @@ const GANTT_DEFAULT_COLUMNS = {
 };
 
 function ganttForData(meta, chart) {
-  const gantt = { lane: "equipment", lane_limit: GANTT_DEFAULT_LANE_LIMIT, ...chart.gantt };
+  const defaults = chart.type === "gantt"
+    ? { lane_limit: GANTT_DEFAULT_LANE_LIMIT, color_mode: "column", embedded_history: true }
+    : { color_mode: "selection" };
+  const gantt = { lane: "equipment", ...defaults, ...chart.gantt };
+  if (chart.type === "gantt_sel") delete gantt.embedded_history;
   const names = allowedColumns(meta, chart.data).map(([name]) => name);
   for (const [role, name] of Object.entries(GANTT_DEFAULT_COLUMNS)) {
     if (!names.includes(gantt[role]) && names.includes(name) && (role !== "mask" || !gantt.mask)) {
@@ -270,6 +285,23 @@ function unmark(state, id) {
   delete state.marks[id];
 }
 
+export function updateGanttMark(state, id, key, next) {
+  const previous = state.marks[id];
+  if (JSON.stringify(previous?.[key] ?? null) === JSON.stringify(next ?? null)) return state;
+  const mark = { ...previous };
+  if (next) mark[key] = clone(next);
+  else delete mark[key];
+  const marks = { ...state.marks };
+  if (Object.keys(mark).length) marks[id] = mark;
+  else delete marks[id];
+  return { ...state, marks };
+}
+
+export function selectionReceivers(charts, id, meta) {
+  return referencedBy(charts, id).filter(receiver => charts[receiver].type === "gantt_sel" &&
+    referenceAllowed(charts[receiver], charts[id], meta));
+}
+
 /** 状態遷移（design.md の状態遷移の表）。受け付けない操作は rejected に理由を入れ、state は元のまま。 */
 export function applyOp(state, meta, op) {
   const id = op.chart;
@@ -288,7 +320,7 @@ export function applyOp(state, meta, op) {
       const notes = [];
       c.data = data;
       if (c.type !== "table") {
-        if (c.type !== "gantt" && !names.includes(c.x) && names.length) {
+        if (!isGantt(c.type) && !names.includes(c.x) && names.length) {
           const old = c.x;
           c.x = names[0];
           notes.push(`横軸 ${old} はデータ ${data} に無いため ${c.x} に変えました`);
@@ -298,7 +330,7 @@ export function applyOp(state, meta, op) {
           c.color = null;
           delete c.diff_order;
         }
-        if (c.type === "gantt") {
+        if (isGantt(c.type)) {
           c.gantt = ganttForData(meta, c);
         } else if (c.agg && c.agg !== "count") {
           const t = columnType(meta, data, c.agg_column);
@@ -341,10 +373,14 @@ export function applyOp(state, meta, op) {
           rejected: `参照が循環するため、${id} の参照先を ${refs.join("・")} にできません`,
         };
       }
-      const bad = refs.filter((r) => !referenceAllowed(c, s.charts[r]));
+      const bad = refs.filter((r) => !referenceAllowed(c, s.charts[r], meta));
       if (bad.length) {
         return { state, rejected: `${bad.join("・")} は参照先にできません（前後工程・テーブル・ガント）` };
       }
+      if (c.type === "gantt_sel" && refs.length > 1) {
+        return { state, rejected: "直近作業ガントの参照先は1件まで指定できます" };
+      }
+      if (c.type === "gantt_sel" && JSON.stringify(c.ref || []) !== JSON.stringify(refs)) unmark(s, id);
       c.ref = refs;
       break;
     }
@@ -385,31 +421,45 @@ export function applyOp(state, meta, op) {
       c.steps = validateSteps(op.value, c.steps ?? 5);
       break;
     case "setGanttColumn":
-      if (c.type !== "gantt" || !Object.hasOwn(GANTT_ROLES, op.column)) {
+      if (!isGantt(c.type) || !Object.hasOwn(GANTT_ROLES, op.column)) {
         return { state, rejected: "ガントの設定列を指定してください" };
       }
       if (op.column === "mask" && c.gantt.mask !== op.value && !ganttMaskAvailable(meta, c)) {
         const old = c.gantt.mask;
         if (Array.isArray(c.gantt.hover_columns)) c.gantt.hover_columns = c.gantt.hover_columns.filter(name => name !== old);
       }
+      if (c.gantt[op.column] !== op.value) unmark(s, id);
       if (op.value) c.gantt[op.column] = op.value;
       else delete c.gantt[op.column];
       break;
     case "setGanttLane":
-      if (c.type !== "gantt" || !["equipment", "lot", "mask"].includes(op.value)
+      if (!isGantt(c.type) || !["equipment", "lot", "mask"].includes(op.value)
         || (op.value === "mask" && !ganttMaskAvailable(meta, c))) {
         return { state, rejected: "この表示単位は選べません" };
       }
       c.gantt.lane = op.value;
       break;
     case "setGanttHistoryCount":
-      if (c.type === "gantt" && Number.isSafeInteger(op.value) && op.value >= 1) {
+      if (isGantt(c.type) && Number.isSafeInteger(op.value) && op.value >= 1) {
         c.gantt.history_count = op.value;
       }
       break;
     case "setGanttLaneLimit":
-      if (c.type === "gantt" && Number.isSafeInteger(op.value) && op.value >= 1) {
+      if (isGantt(c.type) && Number.isSafeInteger(op.value) && op.value >= 1) {
         c.gantt.lane_limit = op.value;
+      } else if (c.type === "gantt_sel" && op.value === "") {
+        delete c.gantt.lane_limit;
+      }
+      break;
+    case "setGanttDisplay":
+      if (!isGantt(c.type)) return { state, rejected: "ガントの表示設定を指定してください" };
+      if (op.key === "color_mode" && ["column", "selection"].includes(op.value)) {
+        c.gantt.color_mode = op.value;
+      } else if (op.key === "embedded_history" && c.type === "gantt" && typeof op.value === "boolean") {
+        c.gantt.embedded_history = op.value;
+      } else if (op.key === "hover_columns" || op.key === "range") {
+        if (op.value === null) delete c.gantt[op.key];
+        else c.gantt[op.key] = [...op.value];
       }
       break;
     case "setDiff":
@@ -426,7 +476,7 @@ export function applyOp(state, meta, op) {
     case "setType": {
       const type = op.value;
       const by = referencedBy(s.charts, id).filter(cid =>
-        !referenceAllowed(s.charts[cid], { ...c, type }));
+        s.charts[cid].type !== "gantt_sel" && !referenceAllowed(s.charts[cid], { ...c, type }, meta));
       if (by.length) {
         return {
           state,
@@ -444,7 +494,11 @@ export function applyOp(state, meta, op) {
       }
       if (type === "pareto") c.top_n = c.top_n ?? 30;
       if (type === "flow") c.steps = c.steps ?? 5;
-      if (type === "gantt") {
+      if (isGantt(type)) {
+        if (type !== prevType && isGantt(prevType)) {
+          delete c.gantt.color_mode;
+          delete c.gantt.lane_limit;
+        }
         c.gantt = ganttForData(meta, c);
       } else if (type === "table") {
         if (!c.columns || !c.columns.length) c.columns = names;
@@ -453,7 +507,7 @@ export function applyOp(state, meta, op) {
         delete c.table_sort;
         c.x = c.x || (c.columns && c.columns[0]) || names[0];
         c.color = null;
-      } else if (prevType === "gantt" && !names.includes(c.x)) {
+      } else if (isGantt(prevType) && !names.includes(c.x)) {
         c.x = names[0];
       }
       unmark(s, id);
@@ -496,9 +550,23 @@ export function applyOp(state, meta, op) {
   if (op.type === "setData" || op.type === "setType") {
     for (const [cid, chart] of Object.entries(s.charts)) {
       const bad = (chart.ref || []).find(ref => s.charts[ref]?.type === "flow" &&
-        !referenceAllowed(chart, s.charts[ref]));
+        !referenceAllowed(chart, s.charts[ref], meta));
       if (bad) {
         return { state, rejected: `${cid} の参照 ${bad} を外してから変更してください（前後工程は同じデータの明細表だけ）` };
+      }
+    }
+  }
+  const previous = state.charts[id];
+  const linkageChanged = previous.data !== c.data || previous.type !== c.type ||
+    JSON.stringify(previous.ref || []) !== JSON.stringify(c.ref || []) ||
+    (op.type === "setGanttColumn" && previous.gantt?.[op.column] !== c.gantt[op.column]);
+  if (linkageChanged) {
+    for (const cid of affectedCharts(s.charts, id)) {
+      const chart = s.charts[cid];
+      if (chart.type === "gantt_sel" || (cid === id && state.charts[id].type === "gantt_sel")) {
+        const refs = (chart.ref || []).filter(ref => referenceAllowed(chart, s.charts[ref], meta));
+        if (refs.length !== (chart.ref || []).length) chart.ref = refs;
+        if (cid !== id) unmark(s, cid);
       }
     }
   }
@@ -524,4 +592,59 @@ export function escapeLabel(text) {
 export function shortLabel(text, max = 20) {
   const s = String(text);
   return s.length > max ? s.slice(0, max - 1) + "…" : s;
+}
+
+// ---------------------------------------------------------------------------
+// データの欄（SQL データ。.steering/20261206-data-explorer-sql-dataset/design.md 8.1・9.1）
+// ---------------------------------------------------------------------------
+
+const DATASET_KIND_LABELS = { parquet: "Parquet", union: "union", sql: "SQL" };
+
+/** データの欄の表の行（定義の順）。行数は3桁区切り、定義元は 9.1 の書き方。 */
+export function datasetTableRows(meta) {
+  return Object.entries(meta.datasets || {}).map(([name, d]) => {
+    let origin = "設定ファイル";
+    if (d.origin === "screen") origin = "画面で追加（未保存）";
+    else if (d.edited) origin = "画面で書き換え（未保存）";
+    else if (d.file) origin = `設定ファイル（${d.file}）`;
+    return {
+      name,
+      kind: d.kind,
+      kindLabel: DATASET_KIND_LABELS[d.kind] || d.kind,
+      rows: Number(d.rows || 0).toLocaleString("en-US"),
+      origin,
+      editable: d.kind === "sql",
+    };
+  });
+}
+
+/**
+ * 適用の応答を meta・state に反映する。作り直したデータを使うグラフと、それを参照するグラフの ID を返す。
+ * それらのガントの起点（marks[id].selection と控えの input）は消し、値のマーキングは残す（K22・G7b）。
+ */
+export function applySqlResult(state, meta, response) {
+  const rebuilt = new Set(response.rebuilt || []);
+  const nextMeta = {
+    ...meta,
+    schema: clone(response.schema),
+    color_values: clone(response.color_values),
+    datasets: clone(response.datasets),
+  };
+  const ids = [];
+  const seen = new Set();
+  for (const [cid, chart] of Object.entries(state.charts)) {
+    if (!rebuilt.has(chart.data)) continue;
+    for (const id of affectedCharts(state.charts, cid)) {
+      if (!seen.has(id)) {
+        seen.add(id);
+        ids.push(id);
+      }
+    }
+  }
+  let next = state;
+  for (const id of ids) {
+    next = updateGanttMark(next, id, "selection", null);
+    next = updateGanttMark(next, id, "input", null);
+  }
+  return { meta: nextMeta, state: next, charts: ids };
 }

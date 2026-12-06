@@ -27,6 +27,9 @@ _DECIMAL_RE = re.compile(r"^DECIMAL\(\d+,\s*\d+\)$")
 _DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
+INT64_MAX = 2**63 - 1
+
+
 def quote_ident(name: str) -> str:
     """識別子を `"` で囲む（`"` は二重化する）。"""
     return '"' + name.replace('"', '""') + '"'

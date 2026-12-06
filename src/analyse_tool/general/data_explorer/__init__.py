@@ -31,7 +31,13 @@ from analyse_tool.general.data_explorer.config import (
     merge_state,
     with_defaults,
 )
-from analyse_tool.general.data_explorer.io import close_duckdb, read_json, save_json
+from analyse_tool.general.data_explorer.data_edit import ReadWriteLock, SqlEditor
+from analyse_tool.general.data_explorer.io import (
+    close_duckdb,
+    read_json,
+    save_json,
+    seal_duckdb,
+)
 from analyse_tool.general.data_explorer.io import open_temporary_duckdb as _open_duckdb
 from analyse_tool.general.data_explorer.process import Dataset, build_tables
 from analyse_tool.general.data_explorer.timing import (
@@ -61,12 +67,19 @@ class Explorer:
         datasets: dict[str, Dataset],
         timing: TimingLog | None = None,
     ) -> None:
+        # 画面から SQL を受け付けるので、操作の前にファイル・ネットワークへの接触を止める（K15）
+        seal_duckdb(con)
         self.cfg = cfg
         self.con = con
         self.tmpdir = tmpdir
         self.datasets = datasets
         self.timing = timing
-        self.analyzer = Analyzer(con, datasets, cfg.series_order)
+        row = con.execute("SELECT current_database()").fetchone()
+        self.main_catalog = str(row[0]) if row else "memory"
+        self.analyzer = Analyzer(con, datasets, cfg.series_order, cfg)
+        # 集計（読み取り側）と SQL データの差し替え（書き込み側）の鍵
+        self.rw = ReadWriteLock()
+        self.sql = SqlEditor(self)
         self._lock = threading.Lock()
         self._closed = False
 
@@ -77,7 +90,11 @@ class Explorer:
         return [n for n, t in d.columns if col.is_allowed(t)] if d else []
 
     def meta(self) -> dict[str, Any]:
-        """`GET /api/meta` の応答（初期設定・スキーマ・色分けの値）。"""
+        """`GET /api/meta` の応答（初期設定・スキーマ・色分けの値・データの一覧）。"""
+        with self.rw.read():
+            return self._meta()
+
+    def _meta(self) -> dict[str, Any]:
         charts = {
             cid: with_defaults(c, self._columns(c["data"]))
             for cid, c in self.cfg.charts.items()
@@ -90,17 +107,47 @@ class Explorer:
                 "marks": dict(self.cfg.marks),
                 "series_order": dict(self.cfg.series_order),
             },
+            "chart_references": {
+                target: {
+                    source: contract
+                    for (
+                        receiver,
+                        source,
+                    ), contract in config_mod.CHART_REFERENCES.items()
+                    if receiver == target
+                }
+                for target in config_mod.CHART_TYPES
+            },
             "schema": {
                 name: [[c, t] for c, t in d.columns]
                 for name, d in self.datasets.items()
             },
             "color_values": meta_color_values(self.datasets),
+            "datasets": self.sql.datasets_meta(),
         }
+
+    def preview_sql(self, request: dict[str, Any]) -> dict[str, Any]:
+        """`POST /api/sql/preview`: SQL を試しに実行する（データもグラフも変えない）。"""
+        return self.sql.preview(request)
+
+    def apply_sql(self, request: dict[str, Any]) -> dict[str, Any]:
+        """`POST /api/sql/apply`: SQL データを足す・書き換える（全部反映か何も反映しないか）。"""
+        return self.sql.apply(request)
+
+    def cancel_sql(self) -> dict[str, Any]:
+        """`POST /api/sql/cancel`: 実行中の SQL を止める。"""
+        return self.sql.cancel()
 
     def chart(
         self, request: dict[str, Any], *, request_id: str | None = None
     ) -> dict[str, Any]:
         """`POST /api/chart` の応答。"""
+        with self.rw.read():
+            return self._chart(request, request_id=request_id)
+
+    def _chart(
+        self, request: dict[str, Any], *, request_id: str | None = None
+    ) -> dict[str, Any]:
         if self.timing is None or self.timing.failed:
             return self.analyzer.chart(request)
         cid = chart_id = chart_type = None
@@ -133,6 +180,10 @@ class Explorer:
 
     def save(self, request: dict[str, Any]) -> dict[str, Any]:
         """`POST /api/save`（P2）: 画面状態を設定ファイルに書き戻す。"""
+        with self.rw.read():
+            return self._save(request)
+
+    def _save(self, request: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(request, dict):
             return {"error": "要求の形が不正です"}
         raw_path = request.get("path")
@@ -161,6 +212,7 @@ class Explorer:
                 out.parent,
                 available,
                 {name: dataset.types for name, dataset in self.datasets.items()},
+                {name: self.sql.screen_sql[name] for name in self.sql.screen_sql},
             )
             save_json(out, merged)
         except Exception as e:  # noqa: BLE001 - 画面に理由を出す

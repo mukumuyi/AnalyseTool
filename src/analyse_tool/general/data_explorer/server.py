@@ -183,5 +183,11 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 )
         elif path == "/api/save":
             self._send_json(200, explorer.save(payload))
+        elif path == "/api/sql/preview":
+            self._send_json(200, explorer.preview_sql(payload))
+        elif path == "/api/sql/apply":
+            self._send_json(200, explorer.apply_sql(payload))
+        elif path == "/api/sql/cancel":
+            self._send_json(200, explorer.cancel_sql())
         else:
             self._send(404, b"not found", "text/plain; charset=utf-8")
