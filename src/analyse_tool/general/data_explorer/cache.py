@@ -39,7 +39,7 @@ from analyse_tool.general.data_explorer.process import (
 from analyse_tool.general.data_explorer.work_log import operation
 
 # 加工済みテーブル・メタ情報の互換性を変える場合はこの番号を更新する。
-_CACHE_VERSION = 1
+_CACHE_VERSION = 2
 _DB_NAME = "explorer.duckdb"
 _DATASET_TABLE = re.compile(r"ds_t\d+")
 _DATASET_FIELDS = {field.name for field in fields(Dataset)}
@@ -89,7 +89,8 @@ def _source_files(cfg: ExplorerConfig) -> _Sources:
     inputs: _Sources = {}
     errors = []
     for name, dataset in cfg.datasets.items():
-        if dataset.get("union") is not None:
+        # Parquet のメタ情報は path のデータだけから取る（union・SQL データは対象外）
+        if "path" not in dataset:
             continue
         path = cfg.dataset_path(name)
         try:
@@ -112,9 +113,11 @@ def _read_inputs(cfg: ExplorerConfig) -> _Inputs:
         else dataset
         for name, dataset in cfg.datasets.items()
     }
-    data = json.dumps(
-        [duckdb.__version__, datasets, sources], sort_keys=True, separators=(",", ":")
-    )
+    material: list[Any] = [duckdb.__version__, datasets, sources]
+    if cfg.sql_digests:
+        # sql_file の中身（生のバイト列の SHA-256。K12）。SQL ファイルが無い設定では足さない。
+        material.append(cfg.sql_digests)
+    data = json.dumps(material, sort_keys=True, separators=(",", ":"))
     return _Inputs(sources, hashlib.sha256(data.encode("utf-8")).hexdigest())
 
 

@@ -48,6 +48,7 @@ def index_html(meta: dict[str, Any], token: str) -> str:
 <h1>データ探索画面</h1>
 <div class="page-tools" id="page-tools"></div>
 </header>
+<section class="panel data-panel" id="data-panel" aria-label="データの欄" hidden></section>
 <main id="layout">
 {"".join(rows)}
 </main>

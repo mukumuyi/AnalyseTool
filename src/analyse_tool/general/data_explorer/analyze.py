@@ -8,9 +8,10 @@ design.md「1回の問い合わせ」。マーキング条件の解決、正規�
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import math
-import re
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
@@ -23,12 +24,18 @@ from analyse_tool.general.data_explorer import columns as col
 from analyse_tool.general.data_explorer.config import (
     CHART_TYPES,
     GANTT_DEFAULT_HISTORY_COUNT,
+    GANTT_TYPES,
     MARKABLE_TYPES,
+    ExplorerConfig,
     chart_display_errors,
     find_cycle,
     flow_reference_errors,
+    gantt_bounds,
     gantt_errors,
+    gantt_mark_errors,
+    gantt_row_id,
     reference_allowed,
+    reference_errors,
     with_defaults,
 )
 from analyse_tool.general.data_explorer.process import COLOR_LIMIT, Dataset
@@ -49,9 +56,6 @@ class ChartError(Exception):
 # ---------------------------------------------------------------------------
 # 直列化
 # ---------------------------------------------------------------------------
-
-
-_MAX_LIMIT = 2**63 - 1  # DuckDB の LIMIT に渡せる最大値（INT64）
 
 
 def to_json_value(v: Any) -> Any:
@@ -319,6 +323,33 @@ def _gantt_sequence_key(text: str | None) -> dict[str, int | str] | None:
     return {"sign": 2, "magnitude": magnitude, "digits": significant}
 
 
+def dataset_keys(config: ExplorerConfig, names: Iterable[str]) -> dict[str, str]:
+    """データの照合値（work_key の元）。データ名 → 定義の JSON（design.md 6.5）。"""
+
+    def definition(name: str) -> dict[str, Any]:
+        entry = dict(config.datasets[name])
+        if "union" in entry:
+            entry["union"] = [
+                (source, label, definition(source))
+                for source, label in entry["union"].items()
+            ]
+        elif config.is_sql(name):
+            # SQL の本文（sql_file は読み込んだ中身）と参照先の定義
+            entry.pop("sql_file", None)
+            entry["sql"] = config.sql_texts[name]
+            entry["sql_refs"] = [
+                (ref, definition(ref)) for ref in config.sql_refs[name]
+            ]
+        else:
+            entry["path"] = str(config.dataset_path(name).resolve())
+        return entry
+
+    return {
+        name: json.dumps(definition(name), sort_keys=True, ensure_ascii=True)
+        for name in names
+    }
+
+
 class Analyzer:
     """問い合わせを受けて集計する。DuckDB の接続は問い合わせごとに `cursor()` で分ける。"""
 
@@ -327,6 +358,7 @@ class Analyzer:
         con: duckdb.DuckDBPyConnection,
         datasets: dict[str, Dataset],
         series_order: dict[str, list[Any]],
+        config: ExplorerConfig | None = None,
     ) -> None:
         con.create_function(
             "explorer_cell_text",
@@ -346,6 +378,9 @@ class Analyzer:
         self.datasets = datasets
         self.series_order = series_order
         self.log = active_log()
+        self.dataset_keys: dict[str, str] = {}
+        if config is not None:
+            self.dataset_keys = dataset_keys(config, datasets)
 
     # --- 入口 ---------------------------------------------------------------
 
@@ -406,7 +441,7 @@ class _Query:
             data = c.get("data")
             cols = (
                 [n for n, t in analyzer.datasets[data].columns if col.is_allowed(t)]
-                if data in analyzer.datasets
+                if isinstance(data, str) and data in analyzer.datasets
                 else []
             )
             self.charts[cid] = with_defaults(c, cols)
@@ -590,10 +625,18 @@ class _Query:
         d = self.dataset(cid)
         if self.history is not None and ctype != "gantt":
             raise ChartError("履歴はガントで指定してください")
-        if ctype == "gantt":
+        if ctype in GANTT_TYPES:
             errors = gantt_errors(cid, c, d.types)
+            if ctype == "gantt_sel":
+                errors.extend(reference_errors(cid, c, self.charts))
+                if cycle := find_cycle(self.charts, cid):
+                    errors.append(
+                        f"マーキングの参照が循環しています: {' → '.join(cycle)}"
+                    )
             if errors:
                 raise ChartError("\n".join(errors))
+            if ctype == "gantt_sel":
+                return self.run_gantt_history()
             if err := self.chart_error(cid):
                 return {"error": err}
             if self.history is not None:
@@ -795,7 +838,7 @@ class _Query:
         if diff_on:
             params += [_param(m), _param(s)]
         # 設定ファイルの top_n は上限を設けていないので、LIMIT に渡せる INT64 の範囲に収める
-        params.append(min(int(c.get("top_n", 30)), _MAX_LIMIT))
+        params.append(min(int(c.get("top_n", 30)), col.INT64_MAX))
         rows = self.cur.execute(sql, params).fetchall()
         base: dict[str, Any] = {
             "kind": "category",
@@ -1281,6 +1324,10 @@ class _Query:
         return date.fromisoformat(str(start)), date.fromisoformat(str(end))
 
     @staticmethod
+    def gantt_timestamp(column: str) -> str:
+        return f"CAST(h.{col.quote_ident(column)} AS TIMESTAMP)"
+
+    @staticmethod
     def gantt_columns(d: Dataset, gantt: dict[str, Any]) -> dict[str, str]:
         def normalized(name: str | None) -> str:
             return (
@@ -1305,8 +1352,8 @@ class _Query:
             "lot": normalized(gantt["lot"]),
             "source": normalized(gantt.get("history_source", d.source_column)),
             "sequence": sequence,
-            "started": f"CAST(h.{col.quote_ident(gantt['start'])} AS TIMESTAMP)",
-            "ended": f"CAST(h.{col.quote_ident(gantt['end'])} AS TIMESTAMP)",
+            "started": _Query.gantt_timestamp(gantt["start"]),
+            "ended": _Query.gantt_timestamp(gantt["end"]),
         }
 
     @staticmethod
@@ -1332,89 +1379,234 @@ class _Query:
             "actual_start": to_json_value(started),
         }
 
-    def run_gantt_history(self, history: dict[str, Any]) -> dict[str, Any]:
+    def gantt_work_keys(
+        self, dataset: Dataset, row_ids: list[str], row_id_sql: str
+    ) -> dict[str, str]:
+        if not row_ids:
+            return {}
+        # DuckDB 内で文字列化し、Python の日時精度に丸める前の値も区別する。
+        columns = sorted(dataset.columns)
+        fields = ", ".join(
+            f"CAST(h.{col.quote_ident(name)} AS VARCHAR)" for name, _ in columns
+        )
+        rows = self.cur.execute(
+            f"""
+            SELECT {row_id_sql}, {fields} FROM {dataset.table} AS h
+            WHERE {row_id_sql} IN (SELECT unnest(?::BIGINT[]))
+            """,
+            [[int(row_id) for row_id in row_ids]],
+        ).fetchall()
+        prefix = json.dumps(
+            [self.a.dataset_keys.get(dataset.name, dataset.name), columns]
+        )
+        digest = hashlib.sha256(prefix.encode())
+        keys = {}
+        for row_id, *values in rows:
+            work = digest.copy()
+            work.update(json.dumps(values).encode())
+            keys[str(row_id)] = work.hexdigest()
+        return keys
+
+    @staticmethod
+    def gantt_interval(
+        origin: dict[str, Any],
+        lane: int,
+        started: datetime,
+        ended: datetime,
+        series: Any,
+        hover: list[Any],
+        bounds: tuple[datetime, datetime] | None = None,
+    ) -> dict[str, Any]:
+        return {
+            **origin,
+            "lane": lane,
+            "start": to_json_value(max(bounds[0], started) if bounds else started),
+            "end": to_json_value(min(bounds[1], ended) if bounds else ended),
+            "actual_end": to_json_value(ended),
+            "series": to_json_value(series),
+            "hover": hover,
+        }
+
+    def gantt_history_input(self) -> dict[str, Any] | None:
+        chart = self.charts[self.cid]
+        refs = chart["ref"]
+        owner, key = (refs[0], "selection") if refs else (self.cid, "input")
+        mark = self.marks.get(owner)
+        if not isinstance(mark, dict) or key not in mark:
+            return None
+        selection = mark[key]
+        if errors := gantt_mark_errors(owner, key, selection):
+            raise ChartError("\n".join(errors))
+        return selection if selection["data"] == chart["data"] else None
+
+    def run_gantt_history(
+        self, history: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
         chart = self.charts[self.cid]
         d = self.dataset(self.cid)
         gantt = chart["gantt"]
-        ids = history.get("origins")
-        if not isinstance(ids, list) or any(
-            not isinstance(id_, str)
-            or not id_.isascii()
-            or not id_.isdecimal()
-            or len(id_) > 19
-            or not 0 <= int(id_) <= _MAX_LIMIT
-            or str(int(id_)) != id_
-            for id_ in ids
-        ):
-            raise ChartError("履歴ガントの起点IDが不正です")
-        bounds = history.get("range")
-        if (
-            not isinstance(bounds, list)
-            or len(bounds) != 2
-            or not all(isinstance(value, str) for value in bounds)
-        ):
-            raise ChartError("履歴ガントの表示期間が不正です")
+        legacy = history is not None
+        selection = self.gantt_history_input() if not legacy else None
+        saved_origins = selection["origins"] if selection is not None else []
+        if history is not None:
+            ids = history.get("origins")
+            if not isinstance(ids, list) or not all(gantt_row_id(i) for i in ids):
+                raise ChartError("履歴ガントの起点IDが不正です")
+            bounds = history.get("range")
+        else:
+            ids = list(dict.fromkeys(origin["row_id"] for origin in saved_origins))
+            bounds = gantt.get("range", selection["viewport"] if selection else None)
+        period = None
+        if legacy or bounds is not None:
+            try:
+                period = gantt_bounds(bounds)
+            except ValueError as exc:
+                raise ChartError("履歴ガントの表示期間が不正です") from exc
 
-        def parse_bound(value: str) -> datetime:
-            # Plotlyの自動範囲はPython 3.10がそのまま読めない桁数の小数秒も返す。
-            value = re.sub(
-                r"\.(\d+)$", lambda part: "." + part[1][:6].ljust(6, "0"), value
-            )
-            if len(value) == 10:
-                return datetime.combine(date.fromisoformat(value), datetime.min.time())
-            return datetime.fromisoformat(value)
-
-        try:
-            first, last = (parse_bound(value) for value in bounds)
-        except ValueError as exc:
-            raise ChartError("履歴ガントの表示期間が不正です") from exc
-        if first.tzinfo or last.tzinfo or first >= last:
-            raise ChartError("履歴ガントの表示期間が不正です")
-        start, end = to_json_value(first), to_json_value(last)
-        hover_columns = ["設備", "ロット", "開始", "終了", "出所", "順位"]
+        notes: list[str] = []
+        color: str | None = None
+        series: list[Any] = []
+        if not legacy and gantt["color_mode"] == "column":
+            color, series, notes = self.color_setup(self.cid)
+        lane = "equipment" if legacy else gantt["lane"]
+        if lane == "mask" and gantt.get("mask") not in d.types:
+            lane = "equipment"
+            notes.append("マスク列がないため設備別で表示します")
+        custom_hover = None if legacy else gantt.get("hover_columns")
+        hover_columns = (
+            ["設備", "ロット", "開始", "終了", "出所", "順位"]
+            if custom_hover is None
+            else [name for name in custom_hover if name in d.types]
+        )
         result: dict[str, Any] = {
             "kind": "gantt",
-            "lane": "equipment",
+            "lane": lane,
             "lanes": [],
             "intervals": [],
             "hover_columns": hover_columns,
-            "series": [],
-            "notes": [],
-            "range": [start, end],
+            "series": self.series_json(series, color) if color else [],
+            "color_mode": "selection" if legacy else gantt["color_mode"],
+            "notes": notes,
             "empty": True,
+            "empty_reason": "selection",
             "origins": [],
         }
-        if not ids:
+        if period is not None:
+            result["range"] = [to_json_value(dt) for dt in period]
+        if not ids or period is None:
             return result
-        with operation("chart", log=self.a.log, chart=self.cid, type="gantt"):
+        first, last = period
+        # 発信元のある選択だけを、発信元が使う日時列と表示期間で照合する。
+        # 単独復元の控えには発信元の列がなく、作業の同一性で復元する。
+        source_id = chart["ref"][0] if selection is not None and chart["ref"] else None
+        source_chart = self.charts[source_id] if source_id is not None else chart
+        if source_id is not None and (
+            errors := gantt_errors(source_id, source_chart, d.types)
+        ):
+            raise ChartError("\n".join(errors))
+        check_visibility = source_id is not None
+        visible_from, visible_to = (
+            gantt_bounds(selection["viewport"]) if selection else period
+        )
+        with operation("chart", log=self.a.log, chart=self.cid, type=chart["type"]):
             fields = self.gantt_columns(d, gantt)
-            projection = ", ".join(f"{expr} AS {name}" for name, expr in fields.items())
+            fields["origin_start"] = self.gantt_timestamp(
+                source_chart["gantt"]["start"]
+            )
+            fields["origin_end"] = self.gantt_timestamp(source_chart["gantt"]["end"])
+            lane_name = gantt[lane]
+            fields["lane_value"] = col.normalized_expr(
+                f"h.{col.quote_ident(lane_name)}", d.types[lane_name]
+            )
+            fields["series"] = (
+                col.normalized_expr(f"h.{col.quote_ident(color)}", d.types[color])
+                if color
+                else "NULL"
+            )
+            hover_fields = {}
+            if custom_hover is not None:
+                hover_fields = {
+                    f"hover_{index}": f"h.{col.quote_ident(name)}"
+                    for index, name in enumerate(hover_columns)
+                }
+            projection = ", ".join(
+                f"{expr} AS {name}" for name, expr in (fields | hover_fields).items()
+            )
             valid_sql = (
                 f"SELECT * FROM (SELECT {projection} FROM {d.table} AS h) "
                 "WHERE isfinite(started) AND isfinite(ended) AND ended > started"
             )
             with measure("gantt.history_origins"):
+                origin_keys = (
+                    self.gantt_work_keys(d, ids, fields["row_id"]) if not legacy else {}
+                )
+                if not legacy:
+                    # SQL では行 ID をまとめ、照合は入力の選択順で行う。
+                    ids = [
+                        origin["row_id"]
+                        for origin in saved_origins
+                        if origin_keys.get(origin["row_id"]) == origin["work_key"]
+                    ]
+                    if not ids:
+                        return result
                 origin_rows = self.cur.execute(
                     f"""
             SELECT row_id, lot, source, started
             FROM ({valid_sql}) WHERE row_id IN (SELECT unnest(?::BIGINT[]))
             AND lot IS NOT NULL
+            AND (NOT ? OR (
+                isfinite(origin_start) AND isfinite(origin_end) AND origin_end > origin_start
+                AND origin_start < ? AND origin_end > ?
+            ))
             """,
-                    [[int(row_id) for row_id in ids]],
+                    [
+                        [int(row_id) for row_id in ids],
+                        check_visibility,
+                        visible_to,
+                        visible_from,
+                    ],
                 ).fetchall()
             origins = {
                 str(row_id): self.gantt_origin(row_id, lot, source, started)
                 for row_id, lot, source, started in origin_rows
             }
-            if len(origins) != len(ids) or len(
-                {item["lot_key"] for item in origins.values()}
-            ) != len(ids):
+            if legacy and (
+                len(origins) != len(ids)
+                or len({item["lot_key"] for item in origins.values()}) != len(ids)
+            ):
                 raise ChartError("履歴ガントの起点はロットごとに1件指定してください")
-            result["origins"] = [origins[row_id] for row_id in ids]
-
+            # 画面と同じく同一ロットの位置を保ち、最後の有効な作業に置き換える。
+            by_lot: dict[str, dict[str, Any]] = {}
+            for row_id in ids:
+                if row_id in origins:
+                    origin = origins[row_id]
+                    by_lot[origin["lot_key"]] = origin
+            if not by_lot:
+                return result
+            result["origins"] = list(by_lot.values())
+            if not legacy and selection is not None:
+                result["input"] = {
+                    **selection,
+                    "origins": [
+                        {
+                            "row_id": origin["row_id"],
+                            "work_key": origin_keys[origin["row_id"]],
+                        }
+                        for origin in result["origins"]
+                    ],
+                }
+            result["empty_reason"] = "range"
+            ids = [origin["row_id"] for origin in result["origins"]]
             equipment_order = col.name_order_sql(
                 "equipment", d.types[gantt["equipment"]]
             )
+            lane_order = col.name_order_sql("lane_value", d.types[lane_name])
+            hover_expr = "".join(f", v.{name}" for name in hover_fields)
+            lane_limit = (
+                col.INT64_MAX if legacy else gantt.get("lane_limit", col.INT64_MAX)
+            )
+            lane_count = "count(*) OVER ()" if lane_limit < col.INT64_MAX else "0"
+            # 0 始まりで比較し、巨大な上限を DuckDB の Top-N 集約に渡さない。
             # 起点ごとに順位を決めた後で期間と設備の条件を適用する。
             with measure("gantt.history_intervals"):
                 rows = self.cur.execute(
@@ -1443,14 +1635,30 @@ class _Query:
                 FROM preceding WHERE equipment IS NOT NULL AND started < ? AND ended > ?
                 GROUP BY equipment
             ),
-            lanes AS (
-                SELECT equipment, row_number() OVER (ORDER BY first_rank, {equipment_order}) AS lane
+            equipment_lanes AS (
+                SELECT equipment, row_number() OVER (ORDER BY first_rank, {equipment_order}) AS equipment_lane
                 FROM equipment_ranks
+            ),
+            eligible AS MATERIALIZED (
+                SELECT v.*, l.equipment_lane, p.rank
+                FROM valid AS v JOIN equipment_lanes AS l USING (equipment)
+                LEFT JOIN preceding AS p USING (row_id)
+                WHERE v.started < ? AND v.ended > ?
+            ),
+            lane_values AS (
+                SELECT lane_value, min(equipment_lane) AS equipment_lane
+                FROM eligible WHERE lane_value IS NOT NULL GROUP BY lane_value
+            ),
+            lanes AS (
+                SELECT lane_value, row_number() OVER (
+                    ORDER BY {"equipment_lane" if lane == "equipment" else lane_order}
+                ) AS lane, {lane_count} AS lane_count
+                FROM lane_values
             )
-            SELECT l.lane, v.equipment, v.row_id, v.lot, v.source, v.started, v.ended, p.rank
-            FROM valid AS v JOIN lanes AS l USING (equipment)
-            LEFT JOIN preceding AS p USING (row_id)
-            WHERE v.started < ? AND v.ended > ?
+            SELECT l.lane, v.lane_value, v.equipment, v.row_id, v.lot, v.source,
+                   v.started, v.ended, v.rank, v.series, l.lane_count {hover_expr}
+            FROM eligible AS v JOIN lanes AS l USING (lane_value)
+            WHERE l.lane - 1 < ?
             ORDER BY v.started, v.ended, l.lane, v.row_id
             """,
                     [
@@ -1460,36 +1668,70 @@ class _Query:
                         first,
                         last,
                         first,
+                        lane_limit,
                     ],
                 ).fetchall()
-            equipment = {lane: value for lane, value, *_ in rows}
+            values = {index: value for index, value, *_ in rows}
             result["lanes"] = [
                 {
-                    "value": to_json_value(equipment[lane]),
-                    "label": label_of(equipment[lane]),
+                    "value": to_json_value(values[index]),
+                    "label": label_of(values[index]),
                 }
-                for lane in sorted(equipment)
+                for index in sorted(values)
             ]
-            for lane, value, row_id, lot, source, started, ended, rank in rows:
+            if rows and (omitted_lanes := rows[0][10] - lane_limit) > 0:
+                notes.append(f"他 {omitted_lanes} レーンを省略")
+            interval_keys = self.gantt_work_keys(
+                d,
+                [
+                    str(row[3])
+                    for row in rows
+                    if row[4] is not None and str(row[3]) not in origin_keys
+                ],
+                fields["row_id"],
+            )
+            interval_keys.update(origin_keys)
+            for (
+                index,
+                _,
+                equipment,
+                row_id,
+                lot,
+                source,
+                started,
+                ended,
+                rank,
+                series_value,
+                _,
+                *hover,
+            ) in rows:
                 origin = self.gantt_origin(row_id, lot, source, started)
-                actual_end = to_json_value(ended)
+                if origin["lot_key"] is not None:
+                    origin["work_key"] = interval_keys[origin["row_id"]]
+                hover_values = (
+                    [
+                        label_of(equipment),
+                        origin["lot_label"],
+                        origin["actual_start"],
+                        to_json_value(ended),
+                        origin["source_label"] or "",
+                        f"−{rank}" if rank is not None else "",
+                    ]
+                    if custom_hover is None
+                    else [label_of(value) for value in hover]
+                )
                 result["intervals"].append(
                     {
-                        **origin,
-                        "lane": lane - 1,
-                        "start": to_json_value(max(first, started)),
-                        "end": to_json_value(min(last, ended)),
-                        "actual_end": actual_end,
-                        "series": None,
+                        **self.gantt_interval(
+                            origin,
+                            index - 1,
+                            started,
+                            ended,
+                            series_value,
+                            hover_values,
+                            period,
+                        ),
                         "rank": rank,
-                        "hover": [
-                            label_of(value),
-                            origin["lot_label"],
-                            origin["actual_start"],
-                            actual_end,
-                            origin["source_label"] or "",
-                            f"−{rank}" if rank is not None else "",
-                        ],
                     }
                 )
             result["empty"] = not rows
@@ -1503,7 +1745,9 @@ class _Query:
         gantt = chart["gantt"]
         lane = gantt["lane"]
         mask = gantt.get("mask")
-        color, series, notes = self.color_setup(cid)
+        color, series, notes = (
+            self.color_setup(cid) if gantt["color_mode"] == "column" else (None, [], [])
+        )
         if lane == "mask" and mask not in types:
             lane = "equipment"
             notes.append("マスク列がないため設備別で表示します")
@@ -1528,6 +1772,7 @@ class _Query:
             "intervals": [],
             "hover_columns": hover_columns,
             "series": self.series_json(series, color) if color else [],
+            "color_mode": gantt["color_mode"],
             "notes": notes,
             "empty": True,
         }
@@ -1538,15 +1783,17 @@ class _Query:
             if condition.kind == "range"
         ]
         bounds: tuple[datetime, datetime] | None = None
-        if days:
+        if "range" in gantt:
+            bounds = gantt_bounds(gantt["range"])
+        elif days:
             first_day = max(start for start, _ in days)
             final_day = min(end for _, end in days)
             bounds = (
                 datetime.combine(first_day, datetime.min.time()),
                 datetime.combine(final_day + timedelta(days=1), datetime.min.time()),
             )
-            if bounds[0] < bounds[1]:
-                result["range"] = [to_json_value(dt) for dt in bounds]
+        if bounds and bounds[0] < bounds[1]:
+            result["range"] = [to_json_value(dt) for dt in bounds]
         if d.rows == 0:
             return result
         with operation("chart", log=self.a.log, chart=cid, type="gantt"):
@@ -1576,18 +1823,37 @@ class _Query:
                 }
                 for rank in order
             ]
-            result["intervals"] = [
-                {
-                    "lane": indexes[rank],
-                    "start": to_json_value(start),
-                    "end": to_json_value(end),
-                    "series": to_json_value(series_value),
-                    "hover": [label_of(value) for value in hover],
-                    "actual_end": to_json_value(actual_end),
-                    **self.gantt_origin(row_id, lot, source, actual_start),
-                }
-                for _, _, _, rank, _, start, end, series_value, row_id, lot, source, actual_start, actual_end, *hover in picked
-            ]
+            row_id_sql = self.gantt_columns(d, gantt)["row_id"]
+            keys = self.gantt_work_keys(
+                d, [str(row[6]) for row in picked if row[7] is not None], row_id_sql
+            )
+            for (
+                _,
+                _,
+                _,
+                rank,
+                _,
+                series_value,
+                row_id,
+                lot,
+                source,
+                actual_start,
+                actual_end,
+                *hover,
+            ) in picked:
+                origin = self.gantt_origin(row_id, lot, source, actual_start)
+                if origin["lot_key"] is not None:
+                    origin["work_key"] = keys[origin["row_id"]]
+                interval = self.gantt_interval(
+                    origin,
+                    indexes[rank],
+                    actual_start,
+                    actual_end,
+                    series_value,
+                    [label_of(value) for value in hover],
+                    bounds,
+                )
+                result["intervals"].append(interval)
             result["empty"] = not picked
             return result
 
@@ -1641,17 +1907,11 @@ class _Query:
         hover = "".join(f", p.{fields[name]}" for name in hover_columns)
         overlap = "TRUE"
         range_params: list[Any] = []
-        display_params: list[Any] = []
-        start, end = "p.started", "p.ended"
         if bounds and bounds[0] >= bounds[1]:
             overlap = "FALSE"
         elif bounds:
             overlap = "started < ? AND ended > ?"
             range_params = [bounds[1], bounds[0]]
-            # LEFT JOIN が返す空行を NULL のまま残す。
-            start = "CASE WHEN p.started IS NOT NULL THEN greatest(p.started, ?) END"
-            end = "CASE WHEN p.ended IS NOT NULL THEN least(p.ended, ?) END"
-            display_params = list(bounds)
         with measure("gantt.intervals"):
             return self.cur.execute(
                 f"""
@@ -1681,7 +1941,7 @@ class _Query:
                        greatest((SELECT coalesce(sum(n), 0) FROM chosen) - ?, 0) AS omitted_intervals
             )
             SELECT s.invalid, s.omitted_lanes, s.omitted_intervals,
-                   p.lane_rank, p.lane_id, {start}, {end}, p.series,
+                   p.lane_rank, p.lane_id, p.series,
                    p.row_id, p.lot, p.source, p.started, p.ended {hover}
             FROM stats AS s LEFT JOIN picked AS p ON TRUE
             ORDER BY p.started, p.ended, p.lane_rank, {result_order}
@@ -1692,7 +1952,6 @@ class _Query:
                     gantt["lane_limit"],
                     GANTT_INTERVAL_LIMIT,
                     GANTT_INTERVAL_LIMIT,
-                    *display_params,
                 ],
             ).fetchall()
 

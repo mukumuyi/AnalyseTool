@@ -1,12 +1,14 @@
 """data_explorer の起動時のデータ加工（読み込み・計算列・絞り込み・結合・前後工程用の連番）。
 
-design.md「起動時の処理」2。各段で誤りがあれば、その段の終わりに `ConfigError` を送出する。
-作るテーブル: `ds_<i>`（データごとの完成形）。データ名は設定の値なので、テーブル名には通し番号を使う。
+design.md「起動時の処理」2、`.steering/20261206-data-explorer-sql-dataset/design.md` 4章。
+全 Parquet を読んだ後、データを依存の順に1件ずつ完成させ、誤りは最後にまとめて `ConfigError` で送出する。
+作るテーブル: `ds_t<i>`（データごとの完成形）。データ名は設定の値なので、テーブル名には通し番号を使う。
 """
 
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from typing import Any
@@ -14,10 +16,13 @@ from typing import Any
 import duckdb
 
 from analyse_tool.general.data_explorer import columns as col
+from analyse_tool.general.data_explorer import sql_data
 from analyse_tool.general.data_explorer.config import ConfigError, ExplorerConfig
 from analyse_tool.general.data_explorer.io import (
+    RUNTIME_CATALOG,
     describe_parquet,
     load_parquet_table,
+    seal_duckdb,
 )
 from analyse_tool.general.data_explorer.work_log import operation
 
@@ -76,6 +81,20 @@ def _apply_computed_and_filter(
     errors: list[str],
 ) -> bool:
     """計算列を定義順に1つずつ足し、その後に行の絞り込みを当てる。成功したら True。"""
+    # 使えない関数（K15）を、実行する前に調べる（独立レビュー③（2回目）の指摘 中-3）。
+    # 外部アクセスを止めた後の接続で構文木を作るので、ここで調べる
+    # 実際に実行するのと同じ形の文で調べる（表の名前だけが違う）
+    statements = [
+        f"SELECT *, ({item['expr']}) AS {col.quote_ident(item['name'])} FROM t"
+        for item in ds.get("computed") or []
+    ]
+    if ds.get("filter"):
+        statements.append(f"SELECT * FROM t WHERE ({ds['filter']})")
+    for statement in statements:
+        message = sql_data.expression_error(con, name, statement)
+        if message is not None:
+            errors.append(message)
+            return False
     current = src_table
     computed = ds.get("computed")
     if computed:
@@ -134,12 +153,17 @@ def _apply_computed_and_filter(
 
 
 def _select_list(
-    columns: list[tuple[str, str]], compact_datetime_columns: set[str]
+    columns: list[tuple[str, str]],
+    compact_datetime_columns: set[str],
+    *,
+    enum_as_text: bool = False,
 ) -> str:
     parts = []
     for name, type_name in columns:
         q = col.quote_ident(name)
-        if name in compact_datetime_columns:
+        if enum_as_text and col.is_enum(type_name):
+            parts.append(f"CAST({q} AS VARCHAR) AS {q}")
+        elif name in compact_datetime_columns:
             value = f"CAST({q} AS VARCHAR)"
             parts.append(
                 f"CASE WHEN regexp_full_match({value}, '[0-9]{{14}}') "
@@ -156,12 +180,15 @@ def _load_base(
     con: duckdb.DuckDBPyConnection,
     cfg: ExplorerConfig,
     tables: dict[str, str],
+    errors: list[str],
 ) -> dict[str, str]:
-    """結合しないデータを読み込む（`raw_*`）。データ名 → raw テーブル名。"""
-    errors: list[str] = []
+    """Parquet のデータを読み込む（`raw_*`）。データ名 → raw テーブル名。
+
+    誤りは `errors` に足し、そのデータを返り値に含めない（ここでは止めない。design.md 4.1 の1）。
+    """
     raws: dict[str, str] = {}
     for name, ds in cfg.datasets.items():
-        if ds.get("union") is not None:
+        if "path" not in ds:
             continue
         with operation("parquet", dataset=name, errors=errors) as work_log:
             path = cfg.dataset_path(name)
@@ -231,8 +258,6 @@ def _load_base(
                 con.execute(f"DROP TABLE {raw}")
                 continue
             raws[name] = raw
-    if errors:
-        raise ConfigError(errors)
     return raws
 
 
@@ -407,37 +432,150 @@ def _union_observes_input_order(
 
 
 # 加工結果やメタ情報の互換性が変わるときは cache.py の _CACHE_VERSION を更新する。
-def build_tables(
-    con: duckdb.DuckDBPyConnection, cfg: ExplorerConfig
-) -> dict[str, Dataset]:
-    """設定のデータを全て DuckDB のテーブルにする。データ名 → Dataset。
+CursorHook = Callable[[duckdb.DuckDBPyConnection | None], None]
 
-    Raises:
-        ConfigError: 読み込み・計算列・絞り込み・結合・ロットの列の誤り。
+
+@dataclass
+class _Build:
+    """データを依存の順に作るときの共通の材料（design.md 4.1・4.2）。
+
+    Attributes:
+        con: 加工用カーソル（一時ビューを持たない）。
+        tables: データ名 → 表の通し名（`t3`・`r5`。`ds_<通し名>` などの表名になる）。
+        finals: 完成したデータ名 → 表名（他のカタログの表は修飾した名前）。
+        main_catalog: 修飾しない表名が属するカタログ（一時ビューの参照先を修飾するため）。
+        runtime: 画面の適用か（SQL 用カーソルでも `USE dx_runtime` する）。
+        on_cursor: 動いているカーソルを知らせる（中止のため）。中止なら例外を送出してよい。
+        trigger: 作業ログの `trigger`（画面の適用は `apply`）。
     """
-    tables = {name: f"t{i}" for i, name in enumerate(cfg.datasets)}
-    raws = _load_base(con, cfg, tables)
 
-    # 結合しないデータの計算列・絞り込み
-    errors: list[str] = []
-    finals: dict[str, str] = {}
-    for name, raw in raws.items():
-        final = f"ds_{tables[name]}"
-        if _apply_computed_and_filter(
-            con, name, raw, final, cfg.datasets[name], errors
-        ):
-            finals[name] = final
-        con.execute(f"DROP TABLE IF EXISTS {raw}")
-    if errors:
-        raise ConfigError(errors)
+    con: duckdb.DuckDBPyConnection
+    cfg: ExplorerConfig
+    tables: dict[str, str]
+    finals: dict[str, str]
+    errors: list[str]
+    main_catalog: str
+    runtime: bool = False
+    on_cursor: CursorHook | None = None
+    trigger: str | None = None
 
-    # 結合データ（結合元の計算列・絞り込みを引き継ぐ）と、その計算列・絞り込み
-    for name, ds in cfg.datasets.items():
-        if ds.get("union") is None:
-            continue
-        if any(src not in finals for src in ds["union"]):
-            continue
-        with operation("union", dataset=name, errors=errors):
+    def qualified(self, table: str) -> str:
+        if "." in table:
+            return table
+        return f"{col.quote_ident(self.main_catalog)}.main.{table}"
+
+    def created(self, table: str) -> str:
+        """このビルドで作る表（修飾しない名前）を、作る場所のカタログで修飾する。"""
+        if self.runtime:
+            return f"{RUNTIME_CATALOG}.main.{table}"
+        return self.qualified(table)
+
+
+def _current_catalog(con: duckdb.DuckDBPyConnection) -> str:
+    row = con.execute("SELECT current_database()").fetchone()
+    return str(row[0]) if row else "memory"
+
+
+def build_order(cfg: ExplorerConfig, names: list[str] | None = None) -> list[str]:
+    """作る順（依存先が先。同順位は Parquet を先に、その中は定義の順）。"""
+    defined = list(cfg.datasets)
+    order = [n for n in defined if "path" in cfg.datasets[n]]
+    order += [n for n in defined if "path" not in cfg.datasets[n]]
+    edges = {name: cfg.dependencies(name) for name in defined}
+    result = sql_data.topological_order(edges, order)
+    if names is None:
+        return result
+    wanted = set(names)
+    return [n for n in result if n in wanted]
+
+
+def _build_sql(b: _Build, name: str) -> str | None:
+    """SQL データを実行し、Parquet と同じ射影の `raw_<通し名>` を作る（design.md 4.2）。誤りなら None。"""
+    ds = b.cfg.datasets[name]
+    text = b.cfg.sql_texts[name]
+    staged = b.created(f"raw_sql_{b.tables[name]}")
+    raw = f"raw_{b.tables[name]}"
+    stage = (
+        operation("sql", dataset=name, errors=b.errors, trigger=b.trigger)
+        if b.trigger
+        else operation("sql", dataset=name, errors=b.errors)
+    )
+    with stage as work_log:
+        cur = b.con.cursor()
+        try:
+            if b.runtime:
+                cur.execute(f"USE {RUNTIME_CATALOG}")
+            views = {
+                other: (
+                    b.qualified(table),
+                    [
+                        c
+                        for c, _ in _visible_columns(
+                            _describe(b.con, b.qualified(table))
+                        )
+                    ],
+                )
+                for other, table in b.finals.items()
+            }
+            sql_data.create_reference_views(cur, views)
+            if b.on_cursor is not None:
+                b.on_cursor(cur)
+            sql_data.materialize(cur, name, text, staged)
+        except sql_data.SqlDataError as e:
+            work_log.fail(e)
+            b.errors.append(e.message)
+            return None
+        finally:
+            cur.close()
+            if b.on_cursor is not None:
+                b.on_cursor(b.con)
+        try:
+            columns = _describe(b.con, staged)
+            selected = ds.get("compact_datetime_columns", [])
+            types = dict(columns)
+            column_errors = []
+            for column in selected:
+                type_name = types.get(column)
+                if type_name is None:
+                    column_errors.append(
+                        f"データ {name}: 日時変換の列 {column} がありません"
+                    )
+                elif type_name != "VARCHAR" and not col.is_integer(type_name):
+                    column_errors.append(
+                        f"データ {name}: 日時変換の列 {column} は文字列か整数にしてください（{type_name}）"
+                    )
+            if column_errors:
+                b.errors.extend(column_errors)
+                return None
+            projection = _select_list(columns, set(selected), enum_as_text=True)
+            b.con.execute(
+                f"CREATE TABLE {raw} AS SELECT {projection}, "
+                f"row_number() OVER () AS {INPUT_ORDER} FROM {staged}"
+            )
+        except duckdb.InterruptException:
+            b.con.execute(f"DROP TABLE IF EXISTS {raw}")
+            raise
+        except duckdb.Error as e:
+            work_log.fail(e)
+            b.errors.append(sql_data.execution_message(name, e))
+            b.con.execute(f"DROP TABLE IF EXISTS {raw}")
+            return None
+        finally:
+            b.con.execute(f"DROP TABLE IF EXISTS {staged}")
+    return raw
+
+
+def _complete(b: _Build, name: str, raws: dict[str, str]) -> bool:
+    """1つのデータを完成形 `ds_<通し名>` まで作り、ロット・作業順の列を調べる。成功したら True。"""
+    cfg = b.cfg
+    ds = cfg.datasets[name]
+    final = f"ds_{b.tables[name]}"
+    if "path" in ds:
+        raw: str | None = raws.get(name)
+        if raw is None:
+            return False
+    elif ds.get("union") is not None:
+        with operation("union", dataset=name, errors=b.errors):
             # 作業順を付けない結合の行順は、浮動小数点の集計にも影響する。
             contiguous_order = (
                 bool(ds.get("lot") and ds.get("order"))
@@ -448,85 +586,220 @@ def build_tables(
                     )
                     for src in ds["union"]
                 )
-                and not _union_observes_input_order(con, ds)
+                and not _union_observes_input_order(b.con, ds)
             )
-            union_raw = _build_union(
-                con, name, ds, finals, errors, f"raw_{tables[name]}", contiguous_order
+            raw = _build_union(
+                b.con,
+                name,
+                ds,
+                {src: b.qualified(b.finals[src]) for src in ds["union"]},
+                b.errors,
+                f"raw_{b.tables[name]}",
+                contiguous_order,
             )
-        if union_raw is None:
+    else:
+        raw = _build_sql(b, name)
+    if raw is None:
+        return False
+    try:
+        if not _apply_computed_and_filter(b.con, name, raw, final, ds, b.errors):
+            return False
+    finally:
+        b.con.execute(f"DROP TABLE IF EXISTS {raw}")
+    if not _check_dataset_columns(b.con, name, ds, final, b.errors):
+        b.con.execute(f"DROP TABLE IF EXISTS {final}")
+        return False
+    b.finals[name] = b.created(final) if b.runtime else final
+    return True
+
+
+def _check_dataset_columns(
+    con: duckdb.DuckDBPyConnection,
+    name: str,
+    ds: dict[str, Any],
+    table: str,
+    errors: list[str],
+) -> bool:
+    """`lot`・`order`・`flow_product` の列を調べる（E12。完成形を作った直後）。"""
+    with operation("dataset_metadata", dataset=name, errors=errors):
+        types = dict(_visible_columns(_describe(con, table)))
+        start = len(errors)
+        written = [*(ds.get("lot") or []), *(ds.get("order") or [])]
+        missing = [c for c in written if c not in types]
+        if missing:
+            errors.append(
+                f"データ {name}: ロット・作業順の列 {', '.join(missing)} がありません"
+            )
+            return False
+        if (product := ds.get("flow_product")) is not None:
+            sequence = ds["order"][0]
+            product_type, sequence_type = types.get(product), types.get(sequence)
+            if product_type is None or not col.is_allowed(product_type):
+                errors.append(
+                    f"データ {name}: 製品列 {product} が使えません（flow_product）"
+                )
+            if sequence_type is None or not col.is_integer(sequence_type):
+                errors.append(
+                    f"データ {name}: 作業順列 {sequence} は整数列を指定してください（order）"
+                )
+        return len(errors) == start
+
+
+def _build_datasets(b: _Build, names: list[str], raws: dict[str, str]) -> list[str]:
+    """`names` を依存の順に作る。参照先・結合元が作れなかったデータは作業ログも出さずに飛ばす（E13）。
+
+    Returns:
+        完成したデータ名（作った順）。
+    """
+    built: list[str] = []
+    for name in names:
+        if any(dep not in b.finals for dep in b.cfg.dependencies(name)):
             continue
-        raw = union_raw
-        final = f"ds_{tables[name]}"
-        if _apply_computed_and_filter(con, name, raw, final, ds, errors):
-            finals[name] = final
-        con.execute(f"DROP TABLE IF EXISTS {raw}")
-    if errors:
-        raise ConfigError(errors)
+        if _complete(b, name, raws):
+            built.append(name)
+    return built
 
-    # ロットの列・作業順の列（全てのデータができてから隠し列を足す）
+
+def _finish(b: _Build, names: list[str]) -> dict[str, Dataset]:
+    """完成したデータに隠し列（`__lot`・`__pos`）を足し、値の種類を数える（design.md 4.1 の4）。"""
     result: dict[str, Dataset] = {}
-    for name, table in finals.items():
-        with operation("dataset_metadata", dataset=name, errors=errors):
-            ds = cfg.datasets[name]
-            described = _describe(con, table)
-            columns = _visible_columns(described)
-            types = dict(columns)
-            lot, order = ds.get("lot"), ds.get("order", [])
-            flow_columns = None
-            if (product := ds.get("flow_product")) is not None:
-                sequence = order[0]
-                product_type, sequence_type = types.get(product), types.get(sequence)
-                validation_start = len(errors)
-                if product_type is None or not col.is_allowed(product_type):
-                    errors.append(
-                        f"データ {name}: 製品列 {product} が使えません（flow_product）"
-                    )
-                if sequence_type is None or not col.is_integer(sequence_type):
-                    errors.append(
-                        f"データ {name}: 作業順列 {sequence} は整数列を指定してください（order）"
-                    )
-                if len(errors) != validation_start:
-                    continue
-                flow_columns = (product, sequence)
-            has_steps = False
-            if lot and order:
-                missing = [c for c in [*lot, *order] if c not in types]
-                if missing:
-                    errors.append(
-                        f"データ {name}: ロット・作業順の列 {', '.join(missing)} がありません"
-                    )
-                else:
-                    partition = (
-                        [ds["source_column"]] if ds.get("union") else []
-                    ) + list(lot)
-                    if not any(c == "__pos" for c, _ in described):
-                        with operation("sequence", dataset=name):
-                            _add_step_columns(con, table, partition, list(order))
-                    has_steps = True
-            result[name] = Dataset(
-                name=name,
-                table=table,
-                columns=columns,
-                rows=_count(con, table),
-                has_steps=has_steps,
-                flow_columns=flow_columns,
-                source_column=ds.get("source_column") if ds.get("union") else None,
-                input_order=INPUT_ORDER,
-                sequence_column=order[0]
-                if len(order) == 1
-                and order[0] in types
-                and col.is_allowed(types[order[0]])
-                else None,
-            )
-    if errors:
-        raise ConfigError(errors)
-
+    for name in names:
+        ds = b.cfg.datasets[name]
+        table = b.finals[name]
+        local = table.rsplit(".", 1)[-1]
+        described = _describe(b.con, table)
+        columns = _visible_columns(described)
+        types = dict(columns)
+        lot, order = ds.get("lot"), ds.get("order", [])
+        has_steps = False
+        if lot and order:
+            partition = ([ds["source_column"]] if ds.get("union") else []) + list(lot)
+            if not any(c == "__pos" for c, _ in described):
+                with operation("sequence", dataset=name):
+                    _add_step_columns(b.con, local, partition, list(order))
+            has_steps = True
+        product = ds.get("flow_product")
+        result[name] = Dataset(
+            name=name,
+            table=table,
+            columns=columns,
+            rows=_count(b.con, table),
+            has_steps=has_steps,
+            flow_columns=(product, order[0]) if product is not None else None,
+            source_column=ds.get("source_column") if ds.get("union") else None,
+            input_order=INPUT_ORDER,
+            sequence_column=order[0]
+            if len(order) == 1 and order[0] in types and col.is_allowed(types[order[0]])
+            else None,
+        )
     # 値の種類の数え上げ（色分けの候補・色の割り当て・差を選べるか）
     for d in result.values():
         with operation("color_values", dataset=d.name):
             for cname, type_name in d.columns:
                 if col.is_allowed(type_name):
                     d.color_values[cname] = count_color_values(
-                        con, d.table, cname, type_name
+                        b.con, d.table, cname, type_name
                     )
     return result
+
+
+def build_tables(
+    con: duckdb.DuckDBPyConnection, cfg: ExplorerConfig
+) -> dict[str, Dataset]:
+    """設定のデータを全て DuckDB のテーブルにする。データ名 → Dataset（design.md 4.1）。
+
+    全 Parquet を読んだ後に外部アクセスを止め、データを依存の順に1件ずつ完成させる。
+    誤りは依存の単位で止め、最後にまとめて送出する。
+
+    Raises:
+        ConfigError: 読み込み・SQL・計算列・絞り込み・結合・ロットの列の誤り。
+    """
+    tables = {name: f"t{i}" for i, name in enumerate(cfg.datasets)}
+    errors: list[str] = []
+    raws = _load_base(con, cfg, tables, errors)
+    seal_duckdb(con)
+    b = _Build(
+        con=con,
+        cfg=cfg,
+        tables=tables,
+        finals={},
+        errors=errors,
+        main_catalog=_current_catalog(con),
+    )
+    try:
+        built = _build_datasets(b, build_order(cfg), raws)
+    finally:
+        for raw in raws.values():
+            con.execute(f"DROP TABLE IF EXISTS {raw}")
+    if errors:
+        raise ConfigError(errors)
+    return _finish(b, built)
+
+
+def rebuild_datasets(
+    con: duckdb.DuckDBPyConnection,
+    cfg: ExplorerConfig,
+    names: list[str],
+    existing: dict[str, Dataset],
+    tables: dict[str, str],
+    *,
+    main_catalog: str,
+    on_cursor: CursorHook | None = None,
+    trigger: str | None = None,
+) -> dict[str, Dataset]:
+    """画面の適用で、`names` のデータだけを作業用 DB（`dx_runtime`）に作り直す（design.md 6.4 の3）。
+
+    `con` は加工用カーソル（`USE dx_runtime` 済み）。`names` 以外のデータは `existing` の表を読む。
+    作った表は、成功・誤りにかかわらず呼び出し側が片付ける（返り値の `Dataset.table`、誤りなら
+    `ds_<通し名>`）。
+
+    Raises:
+        ConfigError: 起動時と同じ加工の誤り（作りかけの表は消してある）。
+        duckdb.InterruptException: 中止された。
+    """
+    errors: list[str] = []
+    finals = {
+        name: d.table
+        if "." in d.table
+        else f"{col.quote_ident(main_catalog)}.main.{d.table}"
+        for name, d in existing.items()
+        if name not in names
+    }
+    b = _Build(
+        con=con,
+        cfg=cfg,
+        tables=tables,
+        finals=finals,
+        errors=errors,
+        main_catalog=main_catalog,
+        runtime=True,
+        on_cursor=on_cursor,
+        trigger=trigger,
+    )
+    order = build_order(cfg, names)
+    built: list[str] = []
+    try:
+        built = _build_datasets(b, order, {})
+        if errors or len(built) != len(order):
+            raise ConfigError(errors or ["作り直せなかったデータがあります"])
+        return _finish(b, built)
+    except BaseException:
+        drop_runtime_tables(con, cfg, order, tables)
+        raise
+
+
+def drop_runtime_tables(
+    con: duckdb.DuckDBPyConnection,
+    cfg: ExplorerConfig,
+    names: list[str],
+    tables: dict[str, str],
+) -> None:
+    """`rebuild_datasets` が `names` のために作った表（作りかけを含む）を消す。"""
+    for name in names:
+        t = tables[name]
+        computed = cfg.datasets[name].get("computed") or []
+        local = [f"raw_{t}", f"raw_sql_{t}", f"ds_{t}", f"ds_{t}_s"]
+        local += [f"ds_{t}_c{i}" for i in range(len(computed))]
+        for table in local:
+            con.execute(f"DROP TABLE IF EXISTS temp.main.{table}")
+            con.execute(f"DROP TABLE IF EXISTS {RUNTIME_CATALOG}.main.{table}")

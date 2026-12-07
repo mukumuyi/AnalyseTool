@@ -171,7 +171,7 @@ erDiagram
 
 | ツール | 構成 | 備考 |
 | --- | --- | --- |
-| `general/data_explorer` | `cli.py`/`io.py`/`config.py`/`columns.py`/`process.py`/`analyze.py`/`server.py`/`visualize.py`/`static/`/`sample.py`（4ステップ構成の例外。前準備の `prepare.py` は作らない。`sample.py` は一般版サンプルの生成） | 設定ファイル駆動の探索画面。起動時に `process.py` でテーブルを作り、操作ごとに `analyze.py` が集計する。ローカル HTTP サーバー（`server.py`）で配信する。`--make-sample` で作り物のサンプル（設定と Parquet）を書き出せる（`docs/general/data_explorer.md`） |
+| `general/data_explorer` | `cli.py`/`io.py`/`config.py`/`columns.py`/`process.py`/`sql_data.py`/`data_edit.py`/`analyze.py`/`server.py`/`visualize.py`/`static/`/`sample.py`（4ステップ構成の例外。前準備の `prepare.py` は作らない。`sql_data.py` は SQL データの検査と実行、`data_edit.py` は画面からの SQL データの試しに実行・適用・中止、`sample.py` は一般版サンプルの生成） | 設定ファイル駆動の探索画面。起動時に `process.py` でテーブルを作り（Parquet と、利用者が書いた SELECT 文の結果＝SQL データ）、操作ごとに `analyze.py` が集計する。ローカル HTTP サーバー（`server.py`）で配信する。`--make-sample` で作り物のサンプル（設定と Parquet）を書き出せる（`docs/general/data_explorer.md`） |
 
 ## ユースケース図、画面遷移図、ワイヤフレーム
 

@@ -1,4 +1,4 @@
-"""data_explorer のファイル入出力（設定 JSON の読み書き、Parquet の読み書き）。
+"""data_explorer のファイル入出力（設定 JSON の読み書き、Parquet の読み書き、SQL ファイルの読み込み）。
 
 設計原則「ファイル I/O は `io.py` 経由」に従い、設定ファイル・Parquet・保存先への読み書きはここに置く
 （`.steering/20261127-data-explorer/design.md`「起動時の処理」「保存（P2）の書き戻し」）。
@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -68,10 +69,26 @@ def exclusive_file_lock(path: Path) -> Iterator[None]:
         yield
 
 
+RUNTIME_CATALOG = "dx_runtime"
+
+
+def read_sql_file(path: Path) -> tuple[str, str]:
+    """SQL ファイルを読み、本文と生のバイト列の SHA-256 を返す。
+
+    BOM つきの UTF-8 も読む。改行は変えない。UTF-8 として読めなければ `UnicodeDecodeError` を送出する。
+    """
+    data = path.read_bytes()
+    return data.decode("utf-8-sig"), hashlib.sha256(data).hexdigest()
+
+
 def connect_duckdb(
     path: Path, tmpdir: Path, *, read_only: bool = False
 ) -> duckdb.DuckDBPyConnection:
-    """起動専用の DuckDB 接続を作り、タイムゾーンとスピル先を設定する。"""
+    """起動専用の DuckDB 接続を作り、タイムゾーンとスピル先を設定し、作業用 DB を付ける。
+
+    作業用 DB（`dx_runtime`）は画面で SQL データを作り直すときの書き込み先。外部アクセスを止めた後は
+    ファイルを付けられないので、接続を作った直後に付ける。
+    """
     con = duckdb.connect(str(path), read_only=read_only)
     try:
         try:
@@ -79,10 +96,26 @@ def connect_duckdb(
         except duckdb.Error:
             pass  # ICU が無い環境
         con.execute("SET temp_directory = ?", [str(tmpdir / "spill")])
+        runtime = tmpdir / "runtime.duckdb"
+        con.execute(
+            f"ATTACH {_literal(str(runtime))} AS {RUNTIME_CATALOG} (READ_WRITE)"
+        )
     except BaseException:
         con.close()
         raise
     return con
+
+
+def seal_duckdb(con: duckdb.DuckDBPyConnection) -> None:
+    """この DB 実体でのファイル・ネットワークへの接触を止める（戻せない）。
+
+    利用者が書いた SQL・計算列・絞り込みから、ファイルの読み書きや URL を使えなくする。
+    """
+    con.execute("SET enable_external_access = false")
+
+
+def _literal(text: str) -> str:
+    return "'" + text.replace("'", "''") + "'"
 
 
 def close_duckdb(con: duckdb.DuckDBPyConnection | None, tmpdir: Path) -> None:

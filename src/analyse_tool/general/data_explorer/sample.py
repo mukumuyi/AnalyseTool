@@ -186,6 +186,13 @@ def sample_config() -> dict[str, Any]:
                 "computed": [{"name": "category", "expr": CATEGORY_EXPR}],
                 "filter": "access_time IS NOT NULL",
             },
+            # SQL データの例（セッションごとの操作数）。グラフは足さない。
+            "session_steps": {
+                "sql": (
+                    "SELECT design, session_id, count(*) AS steps FROM log "
+                    "GROUP BY design, session_id ORDER BY design, session_id"
+                ),
+            },
         },
         "series_order": {"design": ["A案", "B案"]},
         "charts": {
