@@ -42,7 +42,7 @@
 ## 開発の進め方
 
 - 機能追加・修正時: `steering-workflow` skill（`.claude/skills/steering-workflow/`）に従う
-  （手順の正本は `docs/development-process.md` の「機能追加・修正時の手順」）
+  （`docs/development-process.md` の「共通ルール」「工程間の引き継ぎ」と、通常・簡易の該当工程を参照）
 - 依頼が一文で言い切れないとき・可視化を含むとき: `/kabeuchi`（壁打ち）で要件を固める
 - 図表・ダイアグラムを書く際: `docs/diagram-guidelines.md` を参照
 
