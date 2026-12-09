@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import copy
 import errno
 import os
 import shlex
@@ -106,7 +107,17 @@ class Explorer:
                 "layout": [list(row) for row in self.cfg.layout],
                 "marks": dict(self.cfg.marks),
                 "series_order": dict(self.cfg.series_order),
+                **(
+                    {"popups": copy.deepcopy(self.cfg.raw["popups"])}
+                    if "popups" in self.cfg.raw
+                    else {}
+                ),
             },
+            **(
+                {"popup_origin_types": list(config_mod.POPUP_ORIGIN_TYPES)}
+                if "popups" in self.cfg.raw
+                else {}
+            ),
             "chart_references": {
                 target: {
                     source: contract
@@ -153,8 +164,14 @@ class Explorer:
         cid = chart_id = chart_type = None
         if isinstance(request, dict):
             cid = request.get("chart")
-            if isinstance(cid, str) and cid in self.cfg.charts:
-                chart_id = identifier(cid)
+            # ポップアップの複製は、接頭辞を外した元の ID・種類で記録する（元画面の同じグラフと比べられる）
+            base = (
+                cid.removeprefix(config_mod.POPUP_PREFIX)
+                if isinstance(cid, str)
+                else cid
+            )
+            if isinstance(base, str) and base in self.cfg.charts:
+                chart_id = identifier(base)
                 charts = request.get("charts")
                 chart = charts.get(cid) if isinstance(charts, dict) else None
                 kind = chart.get("type") if isinstance(chart, dict) else None

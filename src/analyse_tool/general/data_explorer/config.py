@@ -10,11 +10,12 @@ import copy
 import json
 import os
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from string import ascii_lowercase, ascii_uppercase
-from typing import Any
+from typing import Any, Literal, cast
 
 import duckdb
 
@@ -25,18 +26,124 @@ from analyse_tool.general.data_explorer.io import read_json, read_sql_file
 # 1つのデータの定義にちょうど1つ書くキー（K4）
 DATASET_KINDS = ("path", "union", "sql", "sql_file")
 GANTT_TYPES = ("gantt", "gantt_sel")
-CHART_TYPES = ("bar", "line", "pareto", "flow", "table", *GANTT_TYPES)
-MARKABLE_TYPES = ("bar", "line", "pareto")
-# (受信側の種類, 発信側の種類) から受け取る条件と同一データ要否を引く。
-CHART_REFERENCES = {
-    (target, source): {"kind": "mark", "same_data": False}
-    for target in CHART_TYPES
-    for source in MARKABLE_TYPES
-    if target != "gantt_sel"
+ConditionKind = Literal["mark", "flow", "selection"]
+
+
+@dataclass(frozen=True)
+class Receive:
+    """受ける条件の種類と、発信元と同じデータに限るか。"""
+
+    kind: ConditionKind  # "mark"（値・日付範囲）／"flow"／"selection"
+    same_data: bool
+
+
+@dataclass(frozen=True)
+class ChartTypeSpec:
+    """グラフの種類ごとの発信・受信・取得の定義（種類の知識はここ1か所）。"""
+
+    emits: ConditionKind | None  # 発信する条件の種類。発信しなければ None
+    receives: tuple[Receive, ...]
+    range_on_datetime_x: bool = False  # 横軸が日時のとき日付範囲で発信する（折れ線）
+    fetch: str | None = (
+        None  # 取得方法（`_Query` のメソッド名）。誤りは構造テストで検出
+    )
+    response_kind: Literal["category", "line", "flow", "table"] | None = None
+    tick_angle: bool = False  # JSON 専用の x_tick_angle を持てる
+    own_columns: Literal["x", "columns"] = "x"
+    # 取得前に検査する自分の列の項目。"x"＝横軸 x、"columns"＝表示列（明細表）
+    empty: str | None = None
+    # データが0行のときの応答を作る `_Query` のメソッド名。None なら共通の空応答
+    logs_in_fetch: bool = False
+    # 取得方法が作業ログ（operation "chart"）の範囲を自分で持つ（前後工程）
+    selection_rows: str | None = None
+    # 発信する選択記述を、同じデータの行 ID の副問い合わせ (sql, params) に変える `_Query` のメソッド名
+
+
+_MARK = Receive("mark", False)
+CHART_TYPE_SPECS: dict[str, ChartTypeSpec] = {
+    "bar": ChartTypeSpec(
+        "mark",
+        (_MARK,),
+        fetch="run_category",
+        response_kind="category",
+        tick_angle=True,
+    ),
+    "line": ChartTypeSpec(
+        "mark",
+        (_MARK,),
+        range_on_datetime_x=True,
+        fetch="run_line",
+        response_kind="line",
+        tick_angle=True,
+    ),
+    "pareto": ChartTypeSpec(
+        "mark",
+        (_MARK,),
+        fetch="run_category",
+        response_kind="category",
+        tick_angle=True,
+    ),
+    "flow": ChartTypeSpec(
+        "flow",
+        (_MARK,),
+        fetch="fetch_flow",
+        response_kind="flow",
+        empty="empty_flow",
+        logs_in_fetch=True,
+        selection_rows="selected_flow_rows",
+    ),
+    "table": ChartTypeSpec(
+        None,
+        (_MARK, Receive("flow", True)),
+        fetch="run_table",
+        response_kind="table",
+        own_columns="columns",
+        empty="empty_table",
+    ),
+    "gantt": ChartTypeSpec("selection", (_MARK,)),
+    "gantt_sel": ChartTypeSpec("selection", (Receive("selection", True),)),
 }
-CHART_REFERENCES["table", "flow"] = {"kind": "flow", "same_data": True}
-for _source in GANTT_TYPES:
-    CHART_REFERENCES["gantt_sel", _source] = {"kind": "selection", "same_data": True}
+CHART_TYPES = tuple(CHART_TYPE_SPECS)
+# (受信側の種類, 発信側の種類) から受け取る条件と同一データ要否を引く（種類定義から導く）。
+CHART_REFERENCES = {
+    (target, source): {"kind": receive.kind, "same_data": receive.same_data}
+    for target in CHART_TYPES
+    for receive in CHART_TYPE_SPECS[target].receives
+    for source in CHART_TYPES
+    if CHART_TYPE_SPECS[source].emits == receive.kind
+}
+
+
+# ポップアップ（#79）：起点にできる種類と、複製の ID の予約接頭辞（設定の ID は `__` で始められない）
+POPUP_ORIGIN_TYPES = ("bar", "pareto", "gantt", "gantt_sel")
+POPUP_PREFIX = "__popup__."
+PopupReceive = Literal["mark", "selection", "match"]
+
+
+def chart_spec(chart_type: Any) -> ChartTypeSpec | None:
+    """種類の定義（無い種類・文字列でない値は None）。"""
+    return CHART_TYPE_SPECS.get(chart_type) if isinstance(chart_type, str) else None
+
+
+def emits_marks(chart_type: Any) -> bool:
+    """値・日付範囲のマーキングを発信できる種類か。"""
+    spec = chart_spec(chart_type)
+    return spec is not None and spec.emits == "mark"
+
+
+def mark_kind_for(chart: dict[str, Any], types: dict[str, str]) -> str:
+    """マーキングの種類（`range`: 日時の横軸の折れ線、`values`: それ以外）。
+
+    `types` はそのグラフのデータの列名→型。
+    """
+    spec = chart_spec(chart.get("type"))
+    if spec is not None and spec.range_on_datetime_x:
+        x = chart.get("x")
+        t = types.get(x) if isinstance(x, str) else None
+        if t is not None and col.is_datetime(t):
+            return "range"
+    return "values"
+
 
 GANTT_COLUMNS = ("start", "end", "equipment", "lot", "operation")
 GANTT_KEYS = (
@@ -321,7 +428,8 @@ def _check_structure(raw: dict[str, Any], errors: list[str]) -> None:
     _check_datasets(datasets, errors)
     _check_charts(charts, datasets, errors)
     _check_cycles(charts, errors)
-    _check_layout(layout, charts, errors)
+    popup_ids = _check_popups(raw, charts, layout, errors)
+    _check_layout(layout, charts, errors, popup_ids)
     _check_marks(raw.get("marks"), charts, errors)
     so = raw.get("series_order")
     if so is not None and not (
@@ -479,7 +587,7 @@ def chart_display_errors(
     ctype = chart.get("type")
     if "x_tick_angle" in chart:
         angle = chart["x_tick_angle"]
-        if ctype not in ("bar", "pareto", "line"):
+        if not (spec := chart_spec(ctype)) or not spec.tick_angle:
             errors.append(
                 _bad(cid, "x_tick_angle", angle, "bar・pareto・line で指定可能")
             )
@@ -746,7 +854,13 @@ def _check_cycles(charts: dict[str, Any], errors: list[str]) -> None:
             errors.append(f"マーキングの参照が循環しています: {' → '.join(cyc)}")
 
 
-def _check_layout(layout: list[Any], charts: dict[str, Any], errors: list[str]) -> None:
+def _check_layout(
+    layout: list[Any],
+    charts: dict[str, Any],
+    errors: list[str],
+    popup_ids: set[str] | frozenset[str] = frozenset(),
+) -> None:
+    """全グラフが `layout` にちょうど1回載るか。`popups` にだけ載せたグラフ（`popup_ids`）は 0 回でよい。"""
     seen: dict[str, int] = {}
     for row in layout:
         if not _is_str_list(row) or not row:
@@ -758,20 +872,232 @@ def _check_layout(layout: list[Any], charts: dict[str, Any], errors: list[str]) 
             seen[cid] = seen.get(cid, 0) + 1
     for cid in charts:
         n = seen.get(cid, 0)
+        if n == 0 and cid in popup_ids:
+            continue
         if n == 0:
             errors.append(f"グラフ {cid} が layout に載っていません")
         elif n > 1:
             errors.append(f"グラフ {cid} が layout に {n} 回載っています")
 
 
-def reference_allowed(chart: dict[str, Any], source: dict[str, Any]) -> bool:
+# ---------------------------------------------------------------------------
+# ポップアップ（#79。.steering/20261208-data-explorer-chart-popup/design.md「設定」）
+# ---------------------------------------------------------------------------
+
+
+def popup_receive(
+    origin: dict[str, Any], target: dict[str, Any]
+) -> PopupReceive | None:
+    """起点 origin の条件を、ポップアップに載せた target が受ける方法（受けられなければ None）。"""
+    ot, tt = origin.get("type"), target.get("type")
+    if ot in ("bar", "pareto"):
+        # 既存の条件の組で、target が起点の種類から値条件を受けられるか（gantt_sel は受けない）
+        return "mark" if reference_kind(target, origin) == "mark" else None
+    if ot in GANTT_TYPES:
+        if tt == "gantt_sel":
+            # 既存の組（gantt_sel ← gantt／gantt_sel、同じデータ）
+            return (
+                "selection" if reference_kind(target, origin) == "selection" else None
+            )
+        return "match" if tt in CHART_TYPES else None
+    return None
+
+
+def popup_match_comparable(origin_type: str, target_type: str) -> bool:
+    """`match` の列の型が起点と載せたグラフで比較できるか（文字列・数値・日時どうし、または同じ正規化型）。"""
+    for same_kind in (col.is_text, col.is_numeric, col.is_datetime):
+        if same_kind(origin_type) or same_kind(target_type):
+            return same_kind(origin_type) and same_kind(target_type)
+    return col.normalized_type(origin_type) == col.normalized_type(target_type)
+
+
+def popup_match_columns(popup: dict[str, Any], origin: dict[str, Any]) -> list[str]:
+    """ガント起点の `match` の列（省略時は起点の `gantt.lot`）。"""
+    match = popup.get("match")
+    if isinstance(match, list):
+        return [m for m in match if isinstance(m, str)]
+    gantt = origin.get("gantt")
+    lot = gantt.get("lot") if isinstance(gantt, dict) else None
+    return [lot] if isinstance(lot, str) else []
+
+
+def _check_popups(
+    raw: dict[str, Any],
+    charts: dict[str, Any],
+    layout: list[Any],
+    errors: list[str],
+) -> set[str]:
+    """`popups` の形・起点・載せるグラフの組・`match` の形を検査し、`popups` に載ったグラフ ID を返す。"""
+    if "popups" not in raw:
+        return set()
+    popups = raw["popups"]
+    if not isinstance(popups, dict):
+        errors.append("popups は {起点のグラフID: {layout, match}} の形にしてください")
+        return set()
+    main_ids = {
+        cid
+        for row in layout
+        if _is_str_list(row)
+        for cid in row
+        if isinstance(cid, str)
+    }
+    popup_ids: set[str] = set()
+    for oid, popup in popups.items():
+        where = f"popups の起点 {oid}"
+        if not isinstance(popup, dict):
+            errors.append(
+                f"{where}: 値は {{layout, match}} のオブジェクトにしてください"
+            )
+            continue
+        found = charts.get(oid)
+        origin: dict[str, Any] = found if isinstance(found, dict) else {}
+        origin_ok = isinstance(found, dict)
+        if not origin_ok:
+            errors.append(f"popups の起点 {oid} が見つかりません")
+        elif oid not in main_ids:
+            errors.append(f"popups の起点 {oid} は元画面の layout に載っていません")
+            origin_ok = False
+        elif origin.get("type") not in POPUP_ORIGIN_TYPES:
+            errors.append(
+                f"{where}: 種類 {origin.get('type')} は起点にできません"
+                f"（{'・'.join(POPUP_ORIGIN_TYPES)}）"
+            )
+            origin_ok = False
+        rows = popup.get("layout")
+        if (
+            not isinstance(rows, list)
+            or not rows
+            or not all(_is_str_list(row) and row for row in rows)
+        ):
+            errors.append(
+                f"{where}: layout は [[グラフID, …], …] の形で1つ以上載せてください"
+            )
+            rows = []
+        seen: dict[str, int] = {}
+        for row in rows:
+            for cid in row:
+                seen[cid] = seen.get(cid, 0) + 1
+        for cid, n in seen.items():
+            popup_ids.add(cid)
+            if cid not in charts:
+                errors.append(f"{where}: layout に存在しないグラフ ID {cid} があります")
+                continue
+            if n > 1:
+                errors.append(f"{where}: layout に {cid} が {n} 回載っています")
+            if cid == oid:
+                errors.append(f"{where}: layout に起点 {oid} 自身は載せられません")
+                continue
+            target = charts[cid]
+            if (
+                origin_ok
+                and isinstance(target, dict)
+                and popup_receive(origin, target) is None
+            ):
+                errors.append(
+                    f"{where}: グラフ {cid}（{target.get('type')}）は起点の条件を受けられません"
+                )
+        if "match" in popup:
+            match = popup["match"]
+            if origin_ok and origin.get("type") not in GANTT_TYPES:
+                errors.append(f"{where}: match はガントの起点にだけ書けます")
+            elif not _is_str_list(match) or not match or len(set(match)) != len(match):
+                errors.append(
+                    f"{where}: match は重複の無い1つ以上の列名のリストにしてください"
+                    f"（{match!r}）"
+                )
+    return popup_ids
+
+
+def popup_match_errors(
+    popups: Any,
+    charts: dict[str, Any],
+    types_of: Callable[[str], dict[str, str] | None],
+) -> list[str]:
+    """ガント起点の `match` の列が起点・載せたグラフのデータにあり、型を比較できるか。
+
+    `types_of(データ名)` は列名→型（分からなければ None＝取得時に検査する）。
+    """
+    if not isinstance(popups, dict):
+        return []
+    errors: list[str] = []
+    for oid, popup in popups.items():
+        origin = charts.get(oid)
+        if (
+            not isinstance(popup, dict)
+            or not isinstance(origin, dict)
+            or origin.get("type") not in GANTT_TYPES
+        ):
+            continue
+        match = popup.get("match")
+        if match is not None and not (_is_str_list(match) and match):
+            continue  # 形の誤りは _check_popups で記録済み
+        where = f"popups の起点 {oid}"
+        origin_types = types_of(origin.get("data", ""))
+        columns = popup_match_columns(popup, origin)
+        origin_col_types: dict[str, str] = {}
+        if origin_types is not None:
+            for name in columns:
+                t = origin_types.get(name)
+                if t is None:
+                    errors.append(
+                        f"{where}: match の列 {name} がデータ {origin.get('data')} にありません"
+                    )
+                elif not col.is_allowed(t):
+                    errors.append(f"{where}: match の列 {name} の型 {t} は使えません")
+                else:
+                    origin_col_types[name] = t
+        rows = popup.get("layout")
+        targets = [
+            cid
+            for row in (rows if isinstance(rows, list) else [])
+            if _is_str_list(row)
+            for cid in row
+        ]
+        for cid in dict.fromkeys(targets):
+            target = charts.get(cid)
+            if not isinstance(target, dict) or popup_receive(origin, target) != "match":
+                continue
+            target_types = types_of(target.get("data", ""))
+            if target_types is None:
+                continue
+            for name in columns:
+                t = target_types.get(name)
+                if t is None:
+                    errors.append(
+                        f"{where}: match の列 {name} がグラフ {cid} のデータ"
+                        f" {target.get('data')} にありません"
+                    )
+                elif not col.is_allowed(t):
+                    errors.append(
+                        f"{where}: match の列 {name} の型 {t} はグラフ {cid} で使えません"
+                    )
+                elif name in origin_col_types and not popup_match_comparable(
+                    origin_col_types[name], t
+                ):
+                    errors.append(
+                        f"{where}: match の列 {name} の型が起点（{origin_col_types[name]}）と"
+                        f"グラフ {cid}（{t}）で比較できません"
+                    )
+    return errors
+
+
+def reference_kind(
+    chart: dict[str, Any], source: dict[str, Any]
+) -> ConditionKind | None:
+    """受け取る条件の種類。条件の組が無い・同じデータの要件を満たさないときは None。"""
     target_type, source_type = chart.get("type"), source.get("type")
     if not isinstance(target_type, str) or not isinstance(source_type, str):
-        return False
+        return None
     contract = CHART_REFERENCES.get((target_type, source_type))
-    return contract is not None and (
-        not contract["same_data"] or chart.get("data") == source.get("data")
-    )
+    if contract is None or (
+        contract["same_data"] and chart.get("data") != source.get("data")
+    ):
+        return None
+    return cast(ConditionKind, contract["kind"])
+
+
+def reference_allowed(chart: dict[str, Any], source: dict[str, Any]) -> bool:
+    return reference_kind(chart, source) is not None
 
 
 def reference_errors(
@@ -844,7 +1170,7 @@ def _check_marks(marks: Any, charts: dict[str, Any], errors: list[str]) -> None:
                 if key in m:
                     errors.extend(gantt_mark_errors(cid, key, m[key]))
             continue
-        if ctype not in MARKABLE_TYPES:
+        if not emits_marks(ctype):
             errors.append(
                 f"グラフ {cid}: 項目 marks は前後工程・テーブルには書けません"
             )
@@ -889,7 +1215,7 @@ def with_defaults(chart: dict[str, Any], all_columns: list[str]) -> dict[str, An
         if ctype == "gantt":
             gantt.setdefault("lane_limit", GANTT_DEFAULT_LANE_LIMIT)
             gantt.setdefault("embedded_history", True)
-    if ctype in ("bar", "pareto", "line"):
+    if (spec := chart_spec(ctype)) and spec.tick_angle:
         c.setdefault("x_tick_angle", 0)
     if ctype in ("bar", "pareto"):
         c.setdefault("bar_mode", "group")
@@ -914,12 +1240,7 @@ def with_defaults(chart: dict[str, Any], all_columns: list[str]) -> dict[str, An
 
 def mark_kind(chart: dict[str, Any], schema: dict[str, list[tuple[str, str]]]) -> str:
     """グラフのマーキングの種類（`range`: 日時の横軸の折れ線、`values`: それ以外）。"""
-    if chart.get("type") == "line":
-        types = dict(schema.get(chart.get("data", ""), []))
-        t = types.get(chart.get("x", ""))
-        if t is not None and col.is_datetime(t):
-            return "range"
-    return "values"
+    return mark_kind_for(chart, dict(schema.get(chart.get("data", ""), [])))
 
 
 def check_charts(
@@ -1023,6 +1344,13 @@ def check_charts(
                     errors.append(
                         f"グラフ {cid}: 項目 marks の値 {v!r} は列 {c['x']}（{t}）に合いません"
                     )
+    errors.extend(
+        popup_match_errors(
+            cfg.raw.get("popups"),
+            cfg.charts,
+            lambda data: dict(schema[data]) if data in schema else None,
+        )
+    )
     return errors
 
 
@@ -1065,10 +1393,10 @@ def merge_state(
                 target[key] = {**unknown, **copy.deepcopy(state[key])}
             elif key in state:
                 target[key] = copy.deepcopy(state[key])
-            elif key == "x_tick_angle" and state.get("type") in (
-                "bar",
-                "pareto",
-                "line",
+            elif (
+                key == "x_tick_angle"
+                and (spec := chart_spec(state.get("type")))
+                and spec.tick_angle
             ):
                 continue  # JSON 専用の角度は画面から送られなくても保持する
             else:
@@ -1092,6 +1420,14 @@ def merge_state(
         _normalize_stacked_chart(target)
     _check_cycles(out["charts"], errors)
     _check_marks(marks, out["charts"], errors)
+    if "popups" in out and isinstance(out.get("layout"), list):
+        _check_popups(out, out["charts"], out["layout"], errors)
+        if dataset_types is not None:
+            errors.extend(
+                popup_match_errors(
+                    out["popups"], out["charts"], lambda data: dataset_types.get(data)
+                )
+            )
     if errors:
         raise ConfigError(errors)
     if marks:

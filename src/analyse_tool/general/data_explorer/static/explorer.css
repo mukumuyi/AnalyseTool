@@ -187,3 +187,31 @@ table.data th input { display: block; width: 8em; max-width: 100%; font: inherit
   background: color-mix(in srgb, #267352 8%, transparent); overflow-wrap: anywhere;
 }
 #data-panel[hidden], #data-panel [hidden] { display: none !important; }
+
+/* ポップアップ（#79。.steering/20261208-data-explorer-chart-popup/screen-popup.html） */
+html.popup-open { overflow: hidden; scrollbar-gutter: stable; }
+.popup-overlay {
+  position: fixed; left: 0; top: 0; width: 100vw; height: 100vh; z-index: 1000;
+  background: rgba(0, 0, 0, 0.45);
+  display: flex; align-items: center; justify-content: center;
+}
+.popup {
+  width: 90vw; height: 90vh;
+  background: var(--surface-1); color: var(--text-primary);
+  border-radius: 8px; box-shadow: 0 6px 28px rgba(0, 0, 0, 0.45);
+  display: flex; flex-direction: column; overflow: hidden;
+}
+.popup-top { flex: none; padding: 8px 12px 6px; border-bottom: 1px solid var(--border); background: var(--surface-1); }
+.popup-header { display: flex; justify-content: space-between; align-items: center; gap: 12px; font-size: 14px; font-weight: bold; }
+.popup-heading { overflow-wrap: anywhere; }
+.popup-header button { font-size: 12px; font-weight: normal; padding: 3px 10px; flex: none; }
+.popup-period {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 6px; font-size: 12px;
+  background: var(--surface-0); border: 1px solid var(--border); border-radius: 5px; padding: 4px 8px;
+}
+.popup-period input { font-size: 12px; width: 236px; max-width: 100%; }
+.popup-period button { font-size: 12px; }
+.popup-period button:disabled { opacity: 0.5; }
+.popup-period .msg { color: var(--warn); margin-left: 6px; }
+.popup-body { flex: 1; overflow: auto; padding: 10px 12px; background: var(--surface-0); }
+.popup .panel { min-height: 120px; }
