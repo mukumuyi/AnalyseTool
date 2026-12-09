@@ -7,11 +7,21 @@ let meta = null;
 let state = null;
 const pendingCharts = new Set();
 const seq = {}; // グラフごとの要求の連番（古い応答は捨てる）
-const view = {}; // グラフごとの描画中のカテゴリ（クリック → 値の対応）
+// 描画部品の表示状態（図の位置 → カテゴリ値の対応 values の解釈にだけ使う）: id → {kind, values}
+const chartViews = new Map();
 const ganttHistories = new Map();
 const flowViews = new Map();
 const flowSelections = new Map();
-const lastBarClick = {}; // グラフごとの、最後に棒をクリックした時刻
+// グラフごとの、最後に棒をクリックした時刻（再描画をまたいで保つ。draw では消さない）
+const lastBarClick = new Map();
+// 元画面に描くグラフ（meta.config.layout に載っている ID）。ポップアップ専用のグラフは含まない（#79）
+let mainIds = new Set();
+let resizeObserver = null;
+// 開いているポップアップ（#79。.steering/20261208-data-explorer-chart-popup/design.md「ブラウザー」）
+let popupState = null;
+// ダブルクリックの判定のために保留しているクリック: id → {key, at, timer, run}
+const clickGates = new Map();
+const CLICK_GATE_MS = 300;
 
 const TYPE_LABELS = { bar: "棒", line: "折れ線", pareto: "パレート図", flow: "前後工程", table: "テーブル", gantt: "ガント", gantt_sel: "直近作業ガント" };
 const SORT_LABELS = { value: "値の降順", name: "名前の昇順", absdiff: "差の絶対値の降順" };
@@ -87,8 +97,13 @@ function apply(op) {
     return;
   }
   pageMessage("");
+  commit(op, res.state);
+}
+
+// 状態を next にして、変わったグラフと下流を描き直す（apply の後半。マークの追加でも使う）
+function commit(op, next) {
   const previous = state;
-  state = res.state;
+  state = next;
   const history = ganttHistories.get(op.chart);
   if (history && history.signature !== ganttSignature(state.charts[op.chart])) {
     history.selected.clear();
@@ -106,7 +121,7 @@ function apply(op) {
     if (flowSelections.delete(id)) highlightFlowSelection(id);
   }
   for (const id of flowSelections.keys()) {
-    if (flowTables(id).length) continue;
+    if (core.flowReceivers(state.charts, id, meta).length) continue;
     flowSelections.delete(id);
     highlightFlowSelection(id);
   }
@@ -118,17 +133,43 @@ function apply(op) {
   refresh(affected);
 }
 
+// 描画先があるグラフか（元画面のパネルと、開いているポップアップの複製）
+function drawable(id) {
+  return !!state.charts[id] && !!document.getElementById(`body-${id}`);
+}
+
+function chartRequest(id) {
+  const p = popupState;
+  if (core.isPopupInstance(id) && p) {
+    const period = p.period.current;
+    if (core.isGantt(state.charts[id].type)) {
+      p.period.fetched.set(id, period ?? state.charts[id].gantt?.range ?? null);
+    }
+    return core.popupRequest(state, id, { origin: p.origin, match: p.match, range: period ?? undefined });
+  }
+  const req = core.buildChartRequest(state, id);
+  for (const key of Object.keys(req.charts)) if (core.isPopupInstance(key)) delete req.charts[key];
+  for (const key of Object.keys(req.marks)) if (core.isPopupInstance(key)) delete req.marks[key];
+  return req;
+}
+
+function received(id, resp, requestId = null) {
+  if (core.isPopupInstance(id)) popupResponse(id, resp);
+  return draw(id, resp, requestId);
+}
+
 function refresh(ids) {
   window.__explorerPending ??= 0;
   for (const id of ids) {
+    if (!drawable(id)) continue;
     if (!pendingCharts.has(id)) {
       pendingCharts.add(id);
       window.__explorerPending += 1;
     }
     seq[id] = (seq[id] || 0) + 1;
     const mine = seq[id];
-    const req = core.buildChartRequest(state, id);
-    const selected = tableFlowSelections(id);
+    const req = chartRequest(id);
+    const selected = core.receivedFlowSelections(state.charts, id, flowSelections, meta);
     if (selected.length) {
       req.flow_selections = Object.fromEntries(selected.map(([ref, item]) => [ref, item.selection]));
     }
@@ -138,8 +179,8 @@ function refresh(ids) {
       if (history) history.plot.style.visibility = "hidden";
     }
     post("/api/chart", req, timing)
-      .then((resp) => (mine === seq[id] ? draw(id, resp, timing?.requestId) : null))
-      .catch((e) => (mine === seq[id] ? draw(id, { error: `通信に失敗しました: ${e.message}` }) : null))
+      .then((resp) => (mine === seq[id] ? received(id, resp, timing?.requestId) : null))
+      .catch((e) => (mine === seq[id] ? received(id, { error: `通信に失敗しました: ${e.message}` }) : null))
       .finally(() => {
         if (mine === seq[id]) {
           pendingCharts.delete(id);
@@ -223,7 +264,7 @@ function renderSettings(id) {
     );
   }
   const refOptions = Object.entries(state.charts)
-    .filter(([cid, rc]) => cid !== id && core.referenceAllowed(c, rc, meta))
+    .filter(([cid, rc]) => cid !== id && mainIds.has(cid) && core.referenceAllowed(c, rc, meta))
     .map(([cid, rc]) => [cid, `${cid} ${rc.title || ""}`.trim()]);
   const refChoices = [["", "なし"], ...refOptions];
   const setRefs = value => apply({ type: "setRef", chart: id, value });
@@ -429,10 +470,13 @@ function setNotes(id, resp) {
   box.replaceChildren();
   for (const n of state.clientNotes[id] || []) box.appendChild(el("div", {}, n));
   for (const n of resp.notes || []) box.appendChild(el("div", {}, n));
+  if (meta.config.popups?.[id] && mainIds.has(id) && !originTypeAllowed(state.charts[id].type)) {
+    box.appendChild(el("div", { class: "error" }, "popups の起点として使えなくなりました（このままでは保存できません）"));
+  }
   if (resp.error) box.appendChild(el("div", { class: "error" }, resp.error));
   const mark = document.getElementById(`mark-${id}`);
   mark.textContent = core.markingLabel(state.marks[id]);
-  for (const [ref, item] of tableFlowSelections(id)) {
+  for (const [ref, item] of core.receivedFlowSelections(state.charts, id, flowSelections, meta)) {
     const clear = el("button", { type: "button", class: "flow-selection-clear" }, "選択解除");
     clear.addEventListener("click", () => setFlowSelection(ref, null));
     mark.append(el("span", { class: "table-flow-selection" }, item.label), clear);
@@ -454,9 +498,27 @@ function showText(body, cls, text) {
   body.replaceChildren(el("div", { class: cls }, text));
 }
 
+// resp.kind から図を作る部品を引く表（棒・パレート／折れ線／前後工程）。
+const FIGURE_PARTS = {
+  category: (id, c, resp) => categoryFigure(id, c, resp, state.marks[id]),
+  line: (id, c, resp) => lineFigure(id, c, resp, state.marks[id], core.markKind(meta, c) === "range"),
+  flow: (id, c, resp) => flowFigure(id, c, resp),
+};
+
+// resp.kind から DOM で描く部品を引く表（明細表）。FIGURE_PARTS の Plotly 部品と並べる。
+// DOM のイベントなので発信は `later` を使わず直接 `apply` に渡す。
+const DOM_PARTS = {
+  table: (id, body, c, resp) => drawTable(
+    body, c, resp,
+    core.receivedFlowSelections(state.charts, id, flowSelections, meta).length > 0,
+    (op) => apply({ ...op, chart: id }),
+  ),
+};
+
 function draw(id, resp, requestId = null) {
   const body = document.getElementById(`body-${id}`);
   const c = state.charts[id];
+  if (!c || !body) return; // 閉じたポップアップの複製に遅れて届いた応答
   // className を丸ごと書き換えると Plotly の js-plotly-plot も消えるので、種類のクラスだけを付け外しする
   for (const t of Object.keys(TYPE_LABELS)) body.classList.toggle(`chart-${t}`, t === c.type);
   if (resp.ignored_flow_selections?.length) {
@@ -464,14 +526,14 @@ function draw(id, resp, requestId = null) {
     for (const ref of resp.ignored_flow_selections) {
       if (!flowSelections.delete(ref)) continue;
       highlightFlowSelection(ref);
-      for (const table of flowTables(ref)) {
+      for (const table of core.flowReceivers(state.charts, ref, meta)) {
         if (table !== id) linked.add(table);
       }
     }
     if (linked.size) refresh([...linked]);
   }
   setNotes(id, resp);
-  view[id] = null;
+  chartViews.delete(id);
   flowViews.delete(id);
   if (resp.kind !== "gantt" || resp.empty) disposeGanttHistory(id);
   if (resp.kind === "gantt" && c.type === "gantt_sel") {
@@ -487,8 +549,8 @@ function draw(id, resp, requestId = null) {
     drawn(id);
     return;
   }
-  if (resp.kind === "table") {
-    drawTable(id, body, c, resp);
+  if (DOM_PARTS[resp.kind]) {
+    DOM_PARTS[resp.kind](id, body, c, resp);
     drawn(id);
     return;
   }
@@ -497,28 +559,34 @@ function draw(id, resp, requestId = null) {
     const message = c.type !== "gantt_sel" ? "該当データなし"
       : resp.empty_reason === "selection" ? "起点が選択されていません"
       : "表示期間内に対象作業がありません";
+    if (resp.kind === "gantt" && resp.range && core.isPopupInstance(id)) {
+      // ポップアップのガントは 0 件でも横軸を残す（ズーム・期間バーで期間を戻せるように）。文言は元画面と同じ
+      return drawGantt(id, body, c, resp, requestId, popupViewport(id)).then(() => {
+        const history = ganttHistories.get(id);
+        if (history?.response === resp) history.plot.before(el("div", { class: "chart-message gantt-empty" }, message));
+      });
+    }
     showText(body, "chart-message", message);
     if (c.type === "gantt_sel") body.prepend(ganttHistoryInput(id));
     drawn(id);
     return;
   }
   if (resp.kind === "gantt") {
-    return drawGantt(id, body, c, resp, requestId);
+    return drawGantt(id, body, c, resp, requestId, popupViewport(id));
   }
   if (!body.classList.contains("js-plotly-plot")) {
     for (const gantt of body.querySelectorAll(".gantt-plot")) window.Plotly.purge(gantt);
     body.replaceChildren();
     body.dataset.bound = "";
   }
-  let fig;
-  if (resp.kind === "category") fig = categoryFigure(id, c, resp);
-  else if (resp.kind === "flow") fig = flowFigure(id, c, resp);
-  else fig = lineFigure(id, c, resp);
+  const kind = FIGURE_PARTS[resp.kind] ? resp.kind : "line";
+  const fig = FIGURE_PARTS[kind](id, c, resp);
+  if (fig.values !== undefined) chartViews.set(id, { kind, values: fig.values });
   const version = seq[id];
   window.Plotly.react(body, fig.data, fig.layout, PLOT_CONFIG).then(() => {
     if (version !== seq[id]) return;
     if (fig.flowView) flowViews.set(id, fig.flowView);
-    bindEvents(id, body);
+    bindPanelEvents(id, body);
     drawn(id);
   });
 }
@@ -679,6 +747,10 @@ function createGanttView(id, body, chart) {
   };
   details.hidden = true;
   body.replaceChildren(details, plot);
+  // 1 回目のクリックで作業名の欄が出て、2 回目が棒から外れることがある（上端のレーン）。保留中ならダブルクリックとして扱う
+  body.addEventListener("dblclick", () => {
+    if (isOriginChart(id)) gateSecond(id);
+  });
   if (history.recent) {
     history.legend = el("div", { class: "gantt-history-legend", "aria-live": "polite" });
     body.prepend(ganttHistoryInput(id), history.legend);
@@ -768,7 +840,7 @@ function publishGanttSelection(id, selection) {
   const next = core.updateGanttMark(state, id, "selection", selection);
   if (next === state) return;
   state = next;
-  const receivers = core.selectionReceivers(state.charts, id, meta);
+  const receivers = core.selectionReceivers(state.charts, id, meta).filter(drawable);
   for (const receiver of receivers) {
     state = core.updateGanttMark(state, receiver, "input", selection);
   }
@@ -1003,6 +1075,7 @@ async function renderGantt(history, chart, resp, requestId, current, viewport) {
   history.signature = ganttSignature(chart);
   const sameInitialRange = JSON.stringify(history.initialRange) === JSON.stringify(resp.range);
   history.response = resp;
+  history.body.querySelector(":scope > .gantt-empty")?.remove();
   history.intervals = new Map(resp.intervals.map(interval => [interval.row_id, interval]));
   history.initialRange = resp.range;
   details.hidden = true;
@@ -1049,6 +1122,8 @@ async function renderGantt(history, chart, resp, requestId, current, viewport) {
   if (plot.dataset.bound !== "1") {
     plot.dataset.bound = "1";
     plot.on("plotly_click", ev => {
+      // ダブルクリックの 2 回目：1 回目で作業名の欄が出て棒の位置がずれることがあるので、位置では判定しない
+      if ((ev.event?.detail ?? 0) >= 2 && isOriginChart(id) && gateSecond(id)) return;
       const point = ev.points[0];
       if (!point) return;
       const event = ev.event?.changedTouches?.[0] ?? ev.event;
@@ -1059,13 +1134,22 @@ async function renderGantt(history, chart, resp, requestId, current, viewport) {
       showDetails(bar?.getAttribute("aria-label") ?? point.customdata);
       const interval = history.intervals.get(bar?.dataset.ganttRow ?? point.data.ids?.[point.pointNumber]);
       const additive = !!(ev.event?.ctrlKey || ev.event?.metaKey);
-      setTimeout(() => selectGanttOrigin(history, interval, additive), 0);
+      const select = () => selectGanttOrigin(history, interval, additive);
+      if (interval && isOriginChart(id)) {
+        gateClick(id, interval.row_id, select, () => setTimeout(() => openFromGantt(history, interval), 0));
+        return;
+      }
+      setTimeout(select, 0);
     });
     plot.on("plotly_doubleclick", () => {
       // Plotlyは別の棒への連続クリックもダブルクリックとして扱う。
       if (history.barClickedAt !== undefined && performance.now() - history.barClickedAt < 300) return;
       setTimeout(() => {
         if (ganttHistories.get(id) !== history) return;
+        if (core.isPopupInstance(id) && popupState?.period.initial) {
+          setPeriod(popupState.period.initial);
+          return;
+        }
         window.Plotly.relayout(plot, history.initialRange
           ? { "xaxis.range": history.initialRange }
           : { "xaxis.autorange": true });
@@ -1076,7 +1160,10 @@ async function renderGantt(history, chart, resp, requestId, current, viewport) {
       queueGanttSync(history);
       alignGanttPlots(history);
     });
-    plot.on("plotly_relayout", () => queueGanttSync(history));
+    plot.on("plotly_relayout", (ev) => {
+      if (core.isPopupInstance(id)) popupGanttMoved(history, ev);
+      queueGanttSync(history);
+    });
     plot.on("plotly_restyle", () => queueGanttSync(history));
   }
   bindGanttPoints(plot, showDetails, history);
@@ -1095,14 +1182,14 @@ function seriesColorFn(c, resp) {
   return (v) => map.get(v);
 }
 
-function markedKeys(id) {
-  const m = state.marks[id];
-  return m && m.values ? new Set(m.values.map(valueKey)) : null;
+// 自分の marks（{values:[…]} など）から、強調するカテゴリの集合を作る。
+function markedKeys(mark) {
+  return mark && mark.values ? new Set(mark.values.map(valueKey)) : null;
 }
 
-function categoryTraces(id, c, resp, cats, xs, useMarks = true, hoverLabels = null) {
+function categoryTraces(c, resp, cats, xs, { mark = null, useMarks = true, hoverLabels = null } = {}) {
   const colorOf = seriesColorFn(c, resp);
-  const marked = useMarks ? markedKeys(id) : null;
+  const marked = useMarks ? markedKeys(mark) : null;
   const opacity = useMarks
     ? cats.map((cat) => (marked && !marked.has(valueKey(cat.value)) ? 0.35 : 1))
     : 1;
@@ -1141,7 +1228,7 @@ function categoryTraces(id, c, resp, cats, xs, useMarks = true, hoverLabels = nu
 }
 
 // 各符号を独立した凡例にし、同じ x 軸のカテゴリ中心に絶対差を置く。
-function differenceParetoTraces(id, resp) {
+function differenceParetoTraces(resp, mark) {
   const indices = resp.diff_order.map(value => resp.series.findIndex(s => s.value === value));
   const names = indices.map(i => core.escapeLabel(resp.series[i].label));
   const signs = [
@@ -1149,7 +1236,7 @@ function differenceParetoTraces(id, resp) {
     { sign: -1, name: names[1] + "が多い", color: isDark() ? "#79b5ff" : "#265eac" },
     { sign: 0, name: "同数", color: core.OTHER_SERIES_COLOR },
   ];
-  const marked = markedKeys(id);
+  const marked = markedKeys(mark);
   return signs.flatMap(({ sign, name, color }) => {
     const xs = resp.categories.flatMap((cat, i) =>
       Number.isFinite(cat.diff) && Math.sign(cat.diff) === sign ? [i] : []);
@@ -1183,16 +1270,17 @@ function tickAxis(layout, xs, texts) {
   layout.xaxis.range = [-0.5, xs.length - 0.5];
 }
 
-function categoryFigure(id, c, resp) {
+// 棒・パレートの図。自分の body・設定・応答・marks だけから {data, layout, values} を作る。
+function categoryFigure(id, c, resp, mark) {
   const cats = resp.categories;
   const xs = cats.map((_, i) => i);
-  view[id] = cats.map((cat) => cat.value);
+  const values = cats.map((cat) => cat.value);
   const layout = baseLayout(id, c);
   layout.barmode = c.bar_mode || "group";
   layout.bargap = 0.2;
   tickAxis(layout, xs, cats.map((cat) => cat.label));
   const diffPareto = c.type === "pareto" && c.diff && c.bar_mode !== "stack" && resp.diff_order?.length === 2;
-  const data = diffPareto ? differenceParetoTraces(id, resp) : categoryTraces(id, c, resp, cats, xs);
+  const data = diffPareto ? differenceParetoTraces(resp, mark) : categoryTraces(c, resp, cats, xs, { mark });
   if (diffPareto) {
     layout.barmode = "overlay";
     layout.yaxis.title.text = "絶対差（" + layout.yaxis.title.text + "）";
@@ -1234,7 +1322,7 @@ function categoryFigure(id, c, resp) {
       { text: `他 ${resp.others}件`, xref: "paper", yref: "paper", x: 1, y: 1.12, xanchor: "right", showarrow: false },
     ];
   }
-  return { data, layout };
+  return { data, layout, values };
 }
 
 function flowLabel(cat) {
@@ -1259,24 +1347,9 @@ function flowFigure(id, c, resp) {
       },
     ];
   }
-  const data = categoryTraces(id, c, resp, cats, xs, false, texts);
+  const data = categoryTraces(c, resp, cats, xs, { useMarks: false, hoverLabels: texts });
   const flowView = c.agg === "count" ? { cats, series: resp.series, traceCount: data.length } : null;
   return { data, layout, flowView };
-}
-
-function tableFlowSelections(id) {
-  const chart = state.charts[id];
-  if (chart.type !== "table") return [];
-  return (chart.ref || []).flatMap(ref => {
-    const item = flowSelections.get(ref);
-    return item ? [[ref, item]] : [];
-  });
-}
-
-function flowTables(id) {
-  return Object.entries(state.charts).filter(([, chart]) =>
-    chart.type === "table" && core.referenceAllowed(chart, state.charts[id], meta) &&
-    (chart.ref || []).includes(id)).map(([cid]) => cid);
 }
 
 function sameFlowPoint(selection, cat, series) {
@@ -1307,39 +1380,25 @@ function setFlowSelection(id, item) {
   if (item) flowSelections.set(id, item);
   else flowSelections.delete(id);
   highlightFlowSelection(id);
-  refresh(flowTables(id));
+  refresh(core.flowReceivers(state.charts, id, meta));
 }
 
-function clickFlowBar(id, point) {
-  const plotted = flowViews.get(id);
-  const series = point?.curveNumber;
-  const cat = plotted?.cats[point?.x];
-  if (!cat || !plotted.series[series] || !(cat.values[series] > 0) || !flowTables(id).length) return;
-  setTimeout(() => {
-    if (flowViews.get(id) !== plotted || !flowTables(id).length) return;
-    const current = flowSelections.get(id)?.selection;
-    const entry = plotted.series[series];
-    setFlowSelection(id, sameFlowPoint(current, cat, series) ? null : {
-      selection: { offset: cat.offset, value: cat.value, series, series_value: entry.value },
-      label: `${flowLabel(cat)} · ${entry.label}`,
-    });
-  }, 0);
-}
-
-function lineFigure(id, c, resp) {
+// 折れ線の図。`rangeKind` が真なら日時の横軸（範囲選択）。{data, layout, values} を返す（日時軸の values は null）。
+function lineFigure(id, c, resp, mark, rangeKind) {
   const layout = baseLayout(id, c);
   layout.dragmode = "select";
   layout.selectdirection = "h";
   layout.hovermode = "x unified";
   const colorOf = seriesColorFn(c, resp);
-  const datetime = core.markKind(meta, c) === "range";
+  const datetime = rangeKind;
+  let values = null;
   let xs = resp.x;
   if (datetime) {
     layout.xaxis.type = "date";
     layout.xaxis.tickformat = "%Y-%m-%d";
     layout.xaxis.dtick = 86400000 * Math.max(1, Math.ceil(resp.x.length / 15));
   } else {
-    view[id] = resp.x;
+    values = resp.x;
     xs = resp.x.map((_, i) => i);
     tickAxis(layout, xs, resp.x.map(labelOf));
   }
@@ -1352,7 +1411,7 @@ function lineFigure(id, c, resp) {
     line: { color: colorOf(s.value), width: 2 },
     marker: { size: 8, color: colorOf(s.value) },
   }));
-  const m = state.marks[id];
+  const m = mark;
   if (datetime && m && m.start) {
     layout.shapes = [
       {
@@ -1361,10 +1420,10 @@ function lineFigure(id, c, resp) {
       },
     ];
   }
-  return { data, layout };
+  return { data, layout, values };
 }
 
-function drawTable(id, body, c, resp) {
+function drawTable(body, c, resp, flowFiltered, emit) {
   // 入力中の再集計では見出しの DOM を残し、フォーカス・選択範囲・横スクロールを保つ。
   let table = body.querySelector("table.data");
   const columnKey = JSON.stringify(resp.columns);
@@ -1377,16 +1436,16 @@ function drawTable(id, body, c, resp) {
     for (const column of resp.columns) {
       const th = el("th", { scope: "col" });
       const button = el("button", { type: "button", title: column + "で並べ替え" });
-      button.addEventListener("click", () => apply({ type: "cycleTableSort", chart: id, column }));
+      button.addEventListener("click", () => emit({ type: "cycleTableSort", column }));
       const input = el("input", { type: "search", placeholder: "絞り込み", "aria-label": column + "で絞り込み" });
-      input.addEventListener("input", () => apply({ type: "setTableFilter", chart: id, column, value: input.value }));
+      input.addEventListener("input", () => emit({ type: "setTableFilter", column, value: input.value }));
       th.append(button, input);
       head.appendChild(th);
     }
     table.createTBody();
     body.replaceChildren(total, table);
   }
-  const filtered = Object.keys(c.table_filters || {}).length > 0 || tableFlowSelections(id).length > 0;
+  const filtered = Object.keys(c.table_filters || {}).length > 0 || flowFiltered;
   body.querySelector(".table-total").textContent = (filtered ? "該当行数 " : "総行数 ") + resp.total + "（先頭1,000行まで表示）";
   for (const [i, column] of resp.columns.entries()) {
     const th = table.tHead.rows[0].cells[i];
@@ -1416,49 +1475,438 @@ function later(op) {
   setTimeout(() => apply(op), 0);
 }
 
-function bindEvents(id, body) {
+// 棒・パレートのイベント。`getView`・`getMark` はイベントが起きた時点の表示状態・marks を返す。
+// 返り値はイベント名 → ハンドラー。`emit(op)` はグラフ ID を閉じ込めた発信（`later` 経由）。
+// `originClick(value, additive)` は起点として使えるグラフのクリックを保留したら true を返す（ダブルクリックで開く）。
+function bindCategoryEvents(id, getView, getMark, emit, originClick) {
+  return {
+    plotly_click: (ev) => {
+      const v = getView();
+      if (v?.kind !== "category" || !v.values) return;
+      const p = ev.points.find((pt) => pt.data.type === "bar");
+      if (!p) return; // パレート図の累積線のクリックは無視する
+      lastBarClick.set(id, Date.now());
+      const e = ev.event || {};
+      const value = v.values[p.x];
+      const additive = !!(e.ctrlKey || e.metaKey);
+      if (value !== undefined && originClick(value, additive)) return;
+      emit({ type: "click", value, additive });
+    },
+    plotly_doubleclick: () => {
+      if (Date.now() - (lastBarClick.get(id) || 0) < 400) return; // 棒の上のダブルクリックは解除にしない
+      if (getMark() === undefined) return;
+      emit({ type: "dblclickBlank" });
+    },
+  };
+}
+
+// 折れ線のイベント。`getRangeKind` はイベント時点の判定（描画時の値は使わない）。
+function bindLineEvents(getView, getMark, getRangeKind, emit) {
+  return {
+    // 範囲選択モードでは、ダブルクリックで plotly_deselect が発火する。
+    plotly_deselect: () => {
+      if (getMark() !== undefined) emit({ type: "dblclickBlank" });
+    },
+    plotly_selected: (ev) => {
+      if (!ev || !ev.range || !ev.range.x) return;
+      const [x0, x1] = ev.range.x;
+      if (getRangeKind()) {
+        emit({ type: "select", range: core.roundRangeToDays(x0, x1) });
+        return;
+      }
+      const v = getView();
+      if (v?.kind !== "line" || !v.values) return;
+      const cats = core.rangeToCategories(v.values, x0, x1);
+      if (cats.length) emit({ type: "select", range: cats }); // どのカテゴリにもかからなければ変えない
+    },
+  };
+}
+
+// 前後工程のイベント。`getView`・`getSelection`・`hasReceivers` はイベント時点の表示・選択・受け手の有無、
+// `select(item)` は ID を閉じ込めた発信（item が null なら解除）。
+// 棒を押した時点の表示のまま受け手が残っているときだけ、同じ棒なら解除、違う棒なら置き換える（1件だけ）。
+function bindFlowEvents(getView, getSelection, hasReceivers, select) {
+  return {
+    plotly_click: (ev) => {
+      const point = ev.points.find((pt) => pt.data.type === "bar");
+      const plotted = getView();
+      const series = point?.curveNumber;
+      const cat = plotted?.cats[point?.x];
+      if (!cat || !plotted.series[series] || !(cat.values[series] > 0) || !hasReceivers()) return;
+      setTimeout(() => {
+        if (getView() !== plotted || !hasReceivers()) return;
+        const entry = plotted.series[series];
+        select(sameFlowPoint(getSelection(), cat, series) ? null : {
+          selection: { offset: cat.offset, value: cat.value, series, series_value: entry.value },
+          label: `${flowLabel(cat)} · ${entry.label}`,
+        });
+      }, 0);
+    },
+  };
+}
+
+// 結線は Plotly の要素ごとに1回だけ。種別を変えても同じ body が再利用されるため、
+// 発信するかどうかはイベント時点の種別で、各部品のハンドラーに振り分ける。
+function bindPanelEvents(id, body) {
   if (body.dataset.bound === "1") return;
   body.dataset.bound = "1";
-  body.on("plotly_click", (ev) => {
-    const c = state.charts[id];
-    if (c.type === "flow") {
-      clickFlowBar(id, ev.points.find(pt => pt.data.type === "bar"));
+  const getView = () => chartViews.get(id);
+  const getMark = () => state.marks[id];
+  const getRangeKind = () => core.markKind(meta, state.charts[id]) === "range";
+  const emit = (op) => later({ ...op, chart: id });
+  const originClick = (value, additive) => {
+    if (!isOriginChart(id)) return false;
+    gateClick(id, valueKey(value), () => apply({ type: "click", chart: id, value, additive }),
+      () => setTimeout(() => openFromBar(id, value), 0));
+    return true;
+  };
+  const parts = {
+    category: bindCategoryEvents(id, getView, getMark, emit, originClick),
+    line: bindLineEvents(getView, getMark, getRangeKind, emit),
+    flow: bindFlowEvents(
+      () => flowViews.get(id),
+      () => flowSelections.get(id)?.selection,
+      () => core.flowReceivers(state.charts, id, meta).length > 0,
+      (item) => setFlowSelection(id, item),
+    ),
+  };
+  const partOf = (eventName) => {
+    const type = state.charts[id].type;
+    const part = type === "flow" ? parts.flow : type === "line" ? parts.line : ["bar", "pareto"].includes(type) ? parts.category : null;
+    return part?.[eventName] ?? null;
+  };
+  for (const eventName of ["plotly_click", "plotly_doubleclick", "plotly_deselect", "plotly_selected"]) {
+    body.on(eventName, (ev) => partOf(eventName)?.(ev));
+  }
+}
+
+
+// ---------------------------------------------------------------------------
+// ポップアップ（#79。.steering/20261208-data-explorer-chart-popup/design.md「ブラウザー」）
+// ---------------------------------------------------------------------------
+
+function originTypeAllowed(type) {
+  return (meta.popup_origin_types || []).includes(type);
+}
+
+/** 起点として使えるグラフ（popups に設定があり、元画面に描かれ、いまの種類が起点にできる種類）。 */
+function isOriginChart(id) {
+  return !!meta.config.popups?.[id] && mainIds.has(id) && !popupState && originTypeAllowed(state.charts[id]?.type);
+}
+
+/** 起点のクリックを 300ms 保留し、同じ項目への 2 回目ならダブルクリック（保留したクリックは捨てる）。 */
+function gateClick(id, key, run, onDouble) {
+  const pending = clickGates.get(id);
+  if (pending) {
+    clearTimeout(pending.timer);
+    clickGates.delete(id);
+    if (pending.key === key && performance.now() - pending.at <= CLICK_GATE_MS) {
+      pending.onDouble();
       return;
     }
-    if (!["bar", "pareto"].includes(c.type) || !view[id]) return;
-    const p = ev.points.find((pt) => pt.data.type === "bar");
-    if (!p) return; // パレート図の累積線のクリックは無視する
-    lastBarClick[id] = Date.now();
-    const value = view[id][p.x];
-    const e = ev.event || {};
-    later({ type: "click", chart: id, value, additive: !!(e.ctrlKey || e.metaKey) });
-  });
-  body.on("plotly_doubleclick", () => {
-    if (Date.now() - (lastBarClick[id] || 0) < 400) return; // 棒の上のダブルクリックは解除にしない
-    const c = state.charts[id];
-    if (!["bar", "pareto"].includes(c.type)) return;
-    if (state.marks[id] === undefined) return;
-    later({ type: "dblclickBlank", chart: id });
-  });
-  // 折れ線の範囲選択モードでは、ダブルクリックで plotly_deselect が発火する。
-  body.on("plotly_deselect", () => {
-    if (state.charts[id].type === "line" && state.marks[id] !== undefined) {
-      later({ type: "dblclickBlank", chart: id });
+    pending.run();
+  }
+  const entry = { key, at: performance.now(), run, onDouble };
+  entry.timer = setTimeout(() => {
+    if (clickGates.get(id) !== entry) return;
+    clickGates.delete(id);
+    run();
+  }, CLICK_GATE_MS);
+  clickGates.set(id, entry);
+}
+
+/** 保留中のクリックがあれば、その項目のダブルクリックとして扱う（扱ったら true）。 */
+function gateSecond(id) {
+  const pending = clickGates.get(id);
+  if (!pending || performance.now() - pending.at > CLICK_GATE_MS) return false;
+  clearTimeout(pending.timer);
+  clickGates.delete(id);
+  pending.onDouble();
+  return true;
+}
+
+function cancelClickGates() {
+  for (const entry of clickGates.values()) clearTimeout(entry.timer);
+  clickGates.clear();
+}
+
+/** 棒・パレートの起点：マークに足して（解除しない）開く。 */
+function openFromBar(id, value) {
+  if (!isOriginChart(id)) return;
+  const next = core.addMark(state, id, value);
+  if (next !== state) commit({ type: "click", chart: id }, next);
+  openPopup(id);
+}
+
+/** ガントの起点に作業を足す（同じ行なら何もしない。同じロットの起点は置き換える＝既存の規則）。 */
+function addGanttOrigin(history, interval) {
+  if (!interval?.lot_key || !history.isCurrent() || history.intervals.get(interval.row_id) !== interval) return;
+  const key = interval.lot_key;
+  if (history.selected.get(key)?.row_id === interval.row_id) return;
+  history.selected.set(key, interval);
+  assignGanttColors(history.colors, [...history.selected.values()]);
+  updateGanttSelection(history);
+}
+
+function openFromGantt(history, interval) {
+  const { id } = history;
+  if (!isOriginChart(id) || !history.isCurrent()) return;
+  addGanttOrigin(history, interval);
+  if (!state.marks[id]?.selection?.origins?.length) {
+    showGanttDetails(history.details, "起点に選べない作業です");
+    return;
+  }
+  openPopup(id, ganttVisibleRange(history.plot));
+}
+
+/** 元画面と同じ構造・ID 規則のパネル（設定欄なし。タイトル行は接頭辞を外した元の ID）。 */
+function popupPanel(instanceId, chart) {
+  const panel = el("section", { class: "panel", id: `panel-${instanceId}`, "data-chart": instanceId });
+  const title = el("div", { class: "panel-title" });
+  title.append(
+    el("b", {}, instanceId.slice(core.POPUP_PREFIX.length)), " ",
+    el("span", { class: "title" }, chart.title || ""),
+    el("span", { class: "mark-info", id: `mark-${instanceId}` }),
+  );
+  const body = el("div", { class: `chart-body chart-${chart.type}`, id: `body-${instanceId}` });
+  body.appendChild(el("div", { class: "chart-message" }, "読み込み中…"));
+  panel.append(title, el("div", { class: "notes", id: `notes-${instanceId}` }), body);
+  return panel;
+}
+
+function periodText(range) {
+  return String(range).replace(" ", "T").slice(0, 19);
+}
+function periodMs(value) {
+  return Date.parse(String(value).replace(" ", "T") + "Z");
+}
+function sameRange(a, b) {
+  return !!a && !!b && a.every((v, i) => Math.abs(periodMs(v) - periodMs(b[i])) < 1);
+}
+function containsRange(outer, inner) {
+  return periodMs(outer[0]) <= periodMs(inner[0]) && periodMs(inner[1]) <= periodMs(outer[1]);
+}
+
+function periodBar(p) {
+  const bar = el("div", { class: "popup-period" });
+  const input = label => el("input", { type: "datetime-local", step: "1", "aria-label": label });
+  const start = input("期間の開始");
+  const end = input("期間の終了");
+  const button = (text, next) => {
+    const b = el("button", { type: "button" }, text);
+    b.addEventListener("click", () => {
+      if (p.period.current) setPeriod(next());
+    });
+    return b;
+  };
+  const message = el("span", { class: "msg", role: "status" });
+  const read = () => {
+    const [a, b] = [start.value, end.value];
+    if (!a || !b || !(periodMs(a) < periodMs(b))) {
+      message.textContent = "開始と終了を順に指定してください";
+      return;
     }
+    message.textContent = "";
+    setPeriod([periodText(a), periodText(b)]);
+  };
+  start.addEventListener("change", read);
+  end.addEventListener("change", read);
+  const buttons = [
+    button("広げる", () => core.widenPeriod(p.period.current)),
+    button("狭める", () => core.narrowPeriod(p.period.current)),
+    button("元の範囲", () => p.period.initial),
+  ];
+  bar.append("期間 ", start, " 〜 ", end, ...buttons, message);
+  p.periodNodes = { start, end, buttons, message };
+  return bar;
+}
+
+function updatePeriodBar(p) {
+  const nodes = p.periodNodes;
+  if (!nodes) return;
+  const current = p.period.current;
+  nodes.start.value = current ? periodText(current[0]) : "";
+  nodes.end.value = current ? periodText(current[1]) : "";
+  for (const b of nodes.buttons) b.disabled = !current;
+  if (current) nodes.message.textContent = "";
+}
+
+function setHeading(p, condition) {
+  p.heading.textContent = core.popupHeading(state.charts[p.origin], p.origin, condition);
+}
+
+function openPopup(origin, range = null) {
+  if (popupState) closePopup();
+  const def = meta.config.popups[origin];
+  state = { ...state, charts: core.popupCharts(state.charts, def.layout) };
+  const ids = [...new Set(def.layout.flat())].map(id => core.POPUP_PREFIX + id);
+  const gantts = ids.filter(id => core.isGantt(state.charts[id].type));
+  const originChart = state.charts[origin];
+  const ganttOrigin = core.isGantt(originChart.type);
+  const p = {
+    origin, match: def.match, ids, gantts, ganttOrigin, headed: false, frame: 0,
+    focus: document.activeElement, inerted: [],
+    period: {
+      initial: null, current: null, fetched: new Map(), ranges: new Map(),
+      waiting: new Set(ganttOrigin ? [] : gantts), omitted: new Set(),
+    },
+  };
+  if (ganttOrigin && range) p.period.initial = p.period.current = range;
+
+  const overlay = el("div", { class: "popup-overlay" });
+  const box = el("div", { class: "popup", role: "dialog", "aria-modal": "true" });
+  const top = el("div", { class: "popup-top" });
+  const header = el("div", { class: "popup-header" });
+  p.heading = el("span", { class: "popup-heading" });
+  const closeButton = el("button", { type: "button", class: "popup-close" }, "閉じる（Esc）");
+  closeButton.addEventListener("click", () => closePopup());
+  header.append(p.heading, closeButton);
+  top.append(header);
+  if (gantts.length) top.append(periodBar(p));
+  const content = el("div", { class: "popup-body" });
+  for (const row of def.layout) {
+    const line = el("div", { class: "row" });
+    line.style.setProperty("--cols", String(row.length));
+    for (const id of row) line.appendChild(popupPanel(core.POPUP_PREFIX + id, state.charts[core.POPUP_PREFIX + id]));
+    content.appendChild(line);
+  }
+  box.append(top, content);
+  overlay.appendChild(box);
+  // 背景のクリックは、押したのも離したのも背景のときだけ閉じる（中で押して外で離しても閉じない）
+  let pressedOutside = false;
+  overlay.addEventListener("pointerdown", event => { pressedOutside = event.target === overlay; });
+  overlay.addEventListener("click", event => {
+    if (event.target === overlay && pressedOutside) closePopup();
+    pressedOutside = false;
   });
-  body.on("plotly_selected", (ev) => {
-    const c = state.charts[id];
-    if (c.type !== "line" || !ev || !ev.range || !ev.range.x) return;
-    const [x0, x1] = ev.range.x;
-    if (core.markKind(meta, c) === "range") {
-      later({ type: "select", chart: id, range: core.roundRangeToDays(x0, x1) });
-    } else if (view[id]) {
-      const cats = core.rangeToCategories(view[id], x0, x1);
-      if (cats.length) later({ type: "select", chart: id, range: cats }); // どのカテゴリにもかからなければ変えない
+  for (const child of document.body.children) {
+    if (child.tagName === "SCRIPT" || child.inert) continue;
+    child.inert = true;
+    p.inerted.push(child);
+  }
+  p.overlay = overlay;
+  document.documentElement.classList.add("popup-open");
+  document.body.appendChild(overlay);
+  popupState = p;
+  if (ganttOrigin) setHeading(p, { pending: state.marks[origin]?.selection?.origins?.length ?? 0 });
+  else setHeading(p, { columns: [originChart.x], values: (state.marks[origin]?.values ?? []).map(v => [v]) });
+  updatePeriodBar(p);
+  closeButton.focus({ preventScroll: true });
+  for (const id of ids) resizeObserver?.observe(document.getElementById(`body-${id}`));
+  refresh(ids);
+}
+
+function closePopup() {
+  const p = popupState;
+  if (!p) return;
+  popupState = null;
+  cancelAnimationFrame(p.frame);
+  cancelClickGates();
+  const charts = { ...state.charts };
+  const marks = { ...state.marks };
+  for (const id of p.ids) {
+    seq[id] = (seq[id] || 0) + 1; // 取得中の応答は連番の不一致で捨てる
+    if (pendingCharts.delete(id)) window.__explorerPending -= 1;
+    chartViews.delete(id);
+    flowViews.delete(id);
+    flowSelections.delete(id);
+    lastBarClick.delete(id);
+    disposeGanttHistory(id);
+    const body = document.getElementById(`body-${id}`);
+    if (body) {
+      resizeObserver?.unobserve(body);
+      resetPlot(body);
     }
+    delete charts[id];
+    delete marks[id];
+  }
+  state = { ...state, charts, marks };
+  p.overlay.remove();
+  for (const child of p.inerted) child.inert = false;
+  document.documentElement.classList.remove("popup-open");
+  p.focus?.focus?.({ preventScroll: true });
+}
+
+function popupViewport(id) {
+  const current = core.isPopupInstance(id) ? popupState?.period.current : null;
+  return current ? [...current] : undefined;
+}
+
+function responseRange(resp) {
+  if (resp.range) return resp.range;
+  const intervals = resp.intervals || [];
+  if (!intervals.length) return null;
+  const start = intervals.reduce((a, b) => (periodMs(b.start) < periodMs(a.start) ? b : a)).start;
+  const end = intervals.reduce((a, b) => (periodMs(b.end) > periodMs(a.end) ? b : a)).end;
+  return [start, end];
+}
+
+/** 複製の応答を描く前の処理（見出し・初期の表示期間）。 */
+function popupResponse(id, resp) {
+  const p = popupState;
+  if (!p || !p.ids.includes(id)) return;
+  if (p.ganttOrigin && resp.popup_origin && !p.headed) {
+    p.headed = true;
+    setHeading(p, resp.popup_origin);
+  }
+  if (!p.gantts.includes(id)) return;
+  const period = p.period;
+  if ((resp.notes || []).some(note => note.includes("省略"))) period.omitted.add(id);
+  else period.omitted.delete(id);
+  if (!period.waiting.has(id)) return;
+  period.waiting.delete(id);
+  period.ranges.set(id, resp.error ? null : responseRange(resp));
+  if (period.waiting.size) return;
+  // 棒・パレート起点：各ガントの最初の応答の範囲の両端を合わせて初期の期間にする
+  const initial = core.unionRange([...period.ranges.values()]);
+  if (!initial) return;
+  period.initial = period.current = initial;
+  updatePeriodBar(p);
+  syncPopupPlots(p);
+  const stale = p.gantts.filter(gid => period.fetched.get(gid) && !containsRange(period.fetched.get(gid), initial));
+  if (stale.length) refresh(stale);
+}
+
+/** 期間を変える（期間バー・ボタン・マウス・空白のダブルクリック）。 */
+function setPeriod(range) {
+  const p = popupState;
+  if (!p || !range || sameRange(p.period.current, range)) return;
+  const period = p.period;
+  period.current = [...range];
+  updatePeriodBar(p);
+  syncPopupPlots(p);
+  cancelAnimationFrame(p.frame);
+  p.frame = requestAnimationFrame(() => {
+    if (popupState !== p) return;
+    const ids = p.gantts.filter(id => state.charts[id].type === "gantt_sel" || period.omitted.has(id) ||
+      (period.fetched.get(id) && !containsRange(period.fetched.get(id), period.current)));
+    if (ids.length) refresh(ids);
   });
 }
 
+/** 描画済みのガントの複製の横軸を、現在の期間にそろえる。 */
+function syncPopupPlots(p) {
+  for (const id of p.gantts) {
+    const history = ganttHistories.get(id);
+    if (!history) continue;
+    history.drawing.then(() => {
+      const current = p.period.current;
+      if (popupState !== p || ganttHistories.get(id) !== history || !history.plot._fullLayout || !current) return;
+      if (!sameRange(ganttVisibleRange(history.plot), current)) {
+        window.Plotly.relayout(history.plot, { "xaxis.range": [...current] });
+      }
+    });
+  }
+}
+
+/** 複製のガントをマウスで動かしたら、その範囲を共通の期間にする。 */
+function popupGanttMoved(history, event) {
+  const p = popupState;
+  if (!p || !p.period.initial || !p.gantts.includes(history.id)) return;
+  if (!Object.keys(event || {}).some(key => key.startsWith("xaxis.range"))) return;
+  const range = ganttVisibleRange(history.plot);
+  if (range) setPeriod(range);
+}
 
 // ---------------------------------------------------------------------------
 // データの欄（SQL データ。.steering/20261206-data-explorer-sql-dataset/design.md 8・9 章）
@@ -1700,7 +2148,10 @@ function setupTools() {
       pageMessage("保存先（.json）を入力してください");
       return;
     }
-    const body = { path, overwrite: false, charts: state.charts, marks: state.marks };
+    // 元画面の状態だけを保存する（ポップアップの複製・ポップアップ専用のグラフのマークは送らない）
+    const charts = Object.fromEntries(Object.entries(state.charts).filter(([id]) => !core.isPopupInstance(id)));
+    const marks = Object.fromEntries(Object.entries(state.marks).filter(([id]) => mainIds.has(id)));
+    const body = { path, overwrite: false, charts, marks };
     try {
       let resp = await post("/api/save", body);
       if (resp.exists) {
@@ -1727,13 +2178,15 @@ async function init() {
     marks: structuredClone(meta.config.marks || {}),
     clientNotes: {},
   };
+  mainIds = new Set(meta.config.layout.flat());
   setupTools();
-  const resizeObserver = new ResizeObserver((entries) => {
+  resizeObserver = new ResizeObserver((entries) => {
     for (const { target, contentRect } of entries) {
       const plot = target.classList.contains("js-plotly-plot") ? target : target.querySelector(".gantt-plot");
       if (!plot?.layout) continue;
       const id = target.closest(".panel").dataset.chart;
       const chart = state.charts[id];
+      if (!chart) continue;
       const legend = chartLegend(chart, contentRect.width);
       const widthChanged = core.isGantt(chart.type) && plot.clientWidth !== plot._fullLayout?.width;
       if (widthChanged || legend.orientation !== plot.layout.legend.orientation) {
@@ -1741,11 +2194,18 @@ async function init() {
       }
     }
   });
-  for (const id of Object.keys(state.charts)) {
+  const ids = Object.keys(state.charts).filter(id => mainIds.has(id));
+  for (const id of ids) {
     renderSettings(id);
     resizeObserver.observe(document.getElementById(`body-${id}`));
   }
-  refresh(Object.keys(state.charts));
+  document.addEventListener("keydown", (event) => {
+    if (!popupState || event.key !== "Escape") return;
+    event.preventDefault();
+    event.stopPropagation();
+    closePopup();
+  }, true);
+  refresh(ids);
   window.__explorer = { getState: () => state, apply, meta: () => meta };
 }
 

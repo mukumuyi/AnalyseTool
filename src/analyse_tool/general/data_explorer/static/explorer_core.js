@@ -10,23 +10,59 @@ const INT_TYPES = new Set([
 ]);
 const FLOAT_TYPES = new Set(["FLOAT", "DOUBLE"]);
 const DATETIME_TYPES = new Set(["DATE", "TIMESTAMP"]);
-const MARKABLE = new Set(["bar", "line", "pareto"]);
+// x_tick_angle（JSON 専用の表示項目）を持てる種類。サーバーの種類定義（tick_angle）と同じ。
+// meta に種類定義を出さない制約のため JS にも持ち、食い違いは構造テストで検出する。
+export const TICK_ANGLE_TYPES = new Set(["bar", "line", "pareto"]);
 
 export function isGantt(type) {
   return type === "gantt" || type === "gantt_sel";
 }
 
-export function referenceAllowed(chart, source, meta) {
-  if (!source) return false;
-  if (meta?.chart_references) {
-    const contract = meta.chart_references[chart.type]?.[source.type];
-    return !!contract && (!contract.same_data || chart.data === source.data);
-  }
-  // 単体テストの最小メタ情報ではサーバーの契約表を省略できる。
-  if (chart.type === "gantt_sel") return isGantt(source.type) && chart.data === source.data;
-  return MARKABLE.has(source.type) ||
-    (source.type === "flow" && chart.type === "table" && chart.data === source.data);
+// 単体テスト専用：meta.chart_references を持たない最小メタ情報のための条件の組の写し。
+// 実際の画面は常に meta を受けるので使わない。サーバーの CHART_REFERENCES と同じ組（構造テストで照合）。
+const FROM_VALUES = Object.fromEntries(
+  ["bar", "line", "pareto"].map(t => [t, { kind: "mark", same_data: false }]));
+const FROM_SELECTION = Object.fromEntries(
+  ["gantt", "gantt_sel"].map(t => [t, { kind: "selection", same_data: true }]));
+export const FALLBACK_CHART_REFERENCES = {
+  bar: FROM_VALUES,
+  line: FROM_VALUES,
+  pareto: FROM_VALUES,
+  flow: FROM_VALUES,
+  table: { ...FROM_VALUES, flow: { kind: "flow", same_data: true } },
+  gantt: FROM_VALUES,
+  gantt_sel: FROM_SELECTION,
+};
+
+// 受け取る条件の種類（"mark"・"flow"・"selection"）。条件の組が無い・同じデータの要件を満たさない・
+// 発信元が無いときは null。サーバーの `reference_kind` と同じ判定。
+export function referenceKind(chart, source, meta) {
+  if (!source) return null;
+  const table = meta?.chart_references ?? FALLBACK_CHART_REFERENCES;
+  const contract = table[chart.type]?.[source.type];
+  return contract && (!contract.same_data || chart.data === source.data) ? contract.kind : null;
 }
+
+export function referenceAllowed(chart, source, meta) {
+  return referenceKind(chart, source, meta) !== null;
+}
+
+// `id` の選択記述（kind が "flow"）を受け取るグラフの ID（charts の順）。
+export function flowReceivers(charts, id, meta) {
+  return Object.entries(charts)
+    .filter(([, chart]) => (chart.ref || []).includes(id) && referenceKind(chart, charts[id], meta) === "flow")
+    .map(([cid]) => cid);
+}
+
+// `id` が受け取っている選択記述を、ref の順に [参照元 ID, 選択] で返す。
+export function receivedFlowSelections(charts, id, selections, meta) {
+  const chart = charts[id];
+  return (chart.ref || []).flatMap(ref => {
+    const item = selections.get(ref);
+    return item && referenceKind(chart, charts[ref], meta) === "flow" ? [[ref, item]] : [];
+  });
+}
+
 export const GANTT_DEFAULT_LANE_LIMIT = 20;
 export const GANTT_DEFAULT_HISTORY_COUNT = 5;
 export const GANTT_ROLES = {
@@ -486,7 +522,7 @@ export function applyOp(state, meta, op) {
       const prevType = c.type;
       c.type = type;
       if (!["bar", "pareto"].includes(type)) delete c.bar_mode;
-      if (!MARKABLE.has(type)) delete c.x_tick_angle;
+      if (!TICK_ANGLE_TYPES.has(type)) delete c.x_tick_angle;
       const names = allowedColumns(meta, c.data).map(([n]) => n);
       if (type === "bar") {
         c.sort = c.diff && diffSelectable(meta, c) ? "absdiff" : "value";
@@ -647,4 +683,119 @@ export function applySqlResult(state, meta, response) {
     next = updateGanttMark(next, id, "input", null);
   }
   return { meta: nextMeta, state: next, charts: ids };
+}
+
+// ---------------------------------------------------------------------------
+// ポップアップ（#79。.steering/20261208-data-explorer-chart-popup/design.md「ブラウザー」）
+// ---------------------------------------------------------------------------
+
+/** 複製の ID の予約接頭辞（config.py の POPUP_PREFIX と同じ）。 */
+export const POPUP_PREFIX = "__popup__.";
+
+export function isPopupInstance(id) {
+  return typeof id === "string" && id.startsWith(POPUP_PREFIX);
+}
+
+/**
+ * 元画面の charts に、`layout`（popups.<起点>.layout）の各 X の複製 `__popup__.X` を足した新しい charts。
+ * 古い複製は捨てる。ref はポップアップ内の ID だけ複製に付け替える（gantt_sel は [] ＝サーバーが起点に置き換える）。
+ * 通常ガントの複製は埋め込みの直近作業を出さない。
+ */
+export function popupCharts(charts, layout) {
+  const out = {};
+  for (const [id, chart] of Object.entries(charts)) {
+    if (!isPopupInstance(id)) out[id] = clone(chart);
+  }
+  const ids = new Set(layout.flat());
+  for (const id of ids) {
+    const copy = clone(charts[id]);
+    copy.ref = copy.type === "gantt_sel" ? []
+      : (copy.ref || []).map(ref => (ids.has(ref) ? POPUP_PREFIX + ref : ref));
+    if (copy.type === "gantt") copy.gantt = { ...copy.gantt, embedded_history: false };
+    out[POPUP_PREFIX + id] = copy;
+  }
+  return out;
+}
+
+/** 複製の /api/chart の要求（buildChartRequest に popup {origin, match?, range?} を足す）。 */
+export function popupRequest(state, instanceId, popup) {
+  const req = buildChartRequest(state, instanceId);
+  const body = { origin: popup.origin };
+  if (popup.match !== undefined && popup.match !== null) body.match = clone(popup.match);
+  if (popup.range !== undefined && popup.range !== null) body.range = [...popup.range];
+  req.popup = body;
+  return req;
+}
+
+const HEADING_LIMIT = 5;
+
+/** ポップアップの見出し（起点のグラフ名 ／ 条件）。condition は {columns, values} か {pending: N}。 */
+export function popupHeading(chart, originId, condition) {
+  const name = chart?.title || originId;
+  if (!condition || condition.columns === undefined) {
+    return `${name} ／ 起点 ${condition?.pending ?? 0} 件`;
+  }
+  const text = v => (v === null || v === undefined ? "(NULL)" : String(v));
+  const seen = new Set();
+  const rows = [];
+  for (const row of condition.values) {
+    const key = JSON.stringify(row.map(v => (v === null || v === undefined ? null : [typeof v, String(v)])));
+    if (seen.has(key)) continue;
+    seen.add(key);
+    rows.push(row);
+  }
+  const single = condition.columns.length === 1;
+  const shown = rows.slice(0, HEADING_LIMIT).map(row =>
+    single ? text(row[0]) : `(${row.map(text).join(", ")})`);
+  const rest = rows.length - shown.length;
+  const head = single ? condition.columns[0] : `(${condition.columns.join(", ")})`;
+  return `${name} ／ ${head} = ${shown.join(", ")}${rest > 0 ? ` ほか ${rest} 件` : ""}`;
+}
+
+function periodMs(value) {
+  return Date.parse(String(value).replace(" ", "T") + "Z");
+}
+function periodText(ms) {
+  const iso = new Date(ms).toISOString();
+  return iso.endsWith(".000Z") ? iso.slice(0, 19) : iso.slice(0, -1);
+}
+const MIN_PERIOD_MS = 60 * 1000;
+
+function scalePeriod([start, end], factor) {
+  const a = periodMs(start);
+  const b = periodMs(end);
+  const center = (a + b) / 2;
+  const width = Math.max((b - a) * factor, Math.min(MIN_PERIOD_MS, b - a));
+  return [periodText(Math.round(center - width / 2)), periodText(Math.round(center + width / 2))];
+}
+
+/** 期間バーの「広げる」：中心を保って幅を 2 倍。 */
+export function widenPeriod(range) {
+  return scalePeriod(range, 2);
+}
+
+/** 期間バーの「狭める」：中心を保って幅を 1/2（1 分未満にしない）。 */
+export function narrowPeriod(range) {
+  return scalePeriod(range, 0.5);
+}
+
+/** 範囲（[開始, 終了] か null）の両端を合わせた範囲。null は無視し、全部 null なら null。 */
+export function unionRange(ranges) {
+  let lo = null;
+  let hi = null;
+  for (const range of ranges) {
+    if (!range) continue;
+    const [a, b] = range.map(periodMs);
+    if (lo === null || a < lo[0]) lo = [a, range[0]];
+    if (hi === null || b > hi[0]) hi = [b, range[1]];
+  }
+  return lo && hi ? [lo[1], hi[1]] : null;
+}
+
+/** 棒・パレートのマークに value を足す（解除しない）。既にあれば同じ state を返す。 */
+export function addMark(state, chartId, value) {
+  const current = state.marks?.[chartId]?.values || [];
+  const key = valueKey(value);
+  if (current.some(v => valueKey(v) === key)) return state;
+  return { ...state, marks: { ...state.marks, [chartId]: { values: [...current, value] } } };
 }

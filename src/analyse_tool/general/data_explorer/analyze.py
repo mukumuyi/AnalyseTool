@@ -22,20 +22,27 @@ from duckdb.func import FunctionNullHandling
 
 from analyse_tool.general.data_explorer import columns as col
 from analyse_tool.general.data_explorer.config import (
+    CHART_TYPE_SPECS,
     CHART_TYPES,
     GANTT_DEFAULT_HISTORY_COUNT,
     GANTT_TYPES,
-    MARKABLE_TYPES,
+    POPUP_ORIGIN_TYPES,
+    POPUP_PREFIX,
     ExplorerConfig,
     chart_display_errors,
+    chart_spec,
+    emits_marks,
     find_cycle,
     flow_reference_errors,
     gantt_bounds,
     gantt_errors,
     gantt_mark_errors,
     gantt_row_id,
-    reference_allowed,
+    mark_kind_for,
+    popup_match_comparable,
+    popup_receive,
     reference_errors,
+    reference_kind,
     with_defaults,
 )
 from analyse_tool.general.data_explorer.process import COLOR_LIMIT, Dataset
@@ -236,11 +243,14 @@ def select_steps(
 @dataclass(frozen=True)
 class Condition:
     src: str  # マーキングしたグラフ
-    column: str
-    kind: str  # "values" | "range"
+    column: str | None  # tuples は None（単一の列を前提にする分岐に入れない）
+    kind: str  # "values" | "range" | "tuples"
     values: tuple[Any, ...] = ()
     start: str | None = None
     end: str | None = None
+    # tuples（ポップアップのガント起点の `match`）：列と、起点の作業ごとの値の組
+    columns: tuple[str, ...] = ()
+    rows: tuple[tuple[Any, ...], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -385,12 +395,23 @@ class Analyzer:
     # --- 入口 ---------------------------------------------------------------
 
     def chart(self, request: dict[str, Any]) -> dict[str, Any]:
+        query: _Query | None = None
         try:
-            return _Query(self, request).run()
+            query = _Query(self, request)
+            result = query.run()
         except ChartError as e:
-            return {"error": str(e)}
+            result = {"error": str(e)}
         except Exception as e:  # noqa: BLE001 - そのグラフだけの誤りとして返す
-            return {"error": f"集計に失敗しました: {e}"}
+            result = {"error": f"集計に失敗しました: {e}"}
+        if query is not None and query.popup is not None:
+            # 見出し用の起点の値の組（ガント起点だけ。エラーの応答にも付ける）
+            origin = query.popup_origin_info()
+            if origin is not None:
+                result = {**result, "popup_origin": origin}
+        if isinstance(request, dict) and "popup" in request and "error" in result:
+            # 利用者に複製の予約接頭辞を見せない
+            result = {**result, "error": str(result["error"]).replace(POPUP_PREFIX, "")}
+        return result
 
     # --- 共通 ---------------------------------------------------------------
 
@@ -451,9 +472,139 @@ class _Query:
         self.flow_selections: dict[str, Any] = (
             selections if isinstance(selections, dict) else {}
         )
-        self.table_flow_filters: dict[str, tuple[str, list[Any]]] = {}
+        self.received_rows: dict[str, tuple[str, list[Any]]] = {}
         self.ignored_flow_selections: list[str] = []
         self._err_memo: dict[str, str | None] = {}
+        self.popup: dict[str, Any] | None = None
+        self._popup_tuples: Condition | None = None
+        if "popup" in request:
+            self.popup = self.read_popup(request["popup"])
+
+    # --- ポップアップ（#79。design.md「取得」） -----------------------------
+
+    def read_popup(self, raw: Any) -> dict[str, Any]:
+        """要求の `popup` を検査し、複製の `ref` を起点への暗黙の参照に書き換える。"""
+        if not isinstance(raw, dict):
+            raise ChartError("ポップアップの要求が不正です")
+        oid = raw.get("origin")
+        origin = self.charts.get(oid) if isinstance(oid, str) else None
+        if not isinstance(oid, str) or origin is None or oid.startswith(POPUP_PREFIX):
+            raise ChartError(f"ポップアップの起点 {oid} が見つかりません")
+        if origin.get("type") not in POPUP_ORIGIN_TYPES:
+            raise ChartError(
+                f"ポップアップの起点 {oid}: 種類 {origin.get('type')} は起点にできません"
+            )
+        if not self.cid.startswith(POPUP_PREFIX):
+            raise ChartError(f"グラフ {self.cid} はポップアップの複製ではありません")
+        match: list[str] | None = None
+        if "match" in raw:
+            match = raw["match"]
+            if origin.get("type") not in GANTT_TYPES:
+                raise ChartError(f"起点 {oid}: match はガントの起点にだけ書けます")
+            if (
+                not isinstance(match, list)
+                or not match
+                or not all(isinstance(m, str) for m in match)
+                or len(set(match)) != len(match)
+            ):
+                raise ChartError(
+                    f"起点 {oid}: match は重複の無い1つ以上の列名のリストにしてください"
+                )
+        period: tuple[datetime, datetime] | None = None
+        if raw.get("range") is not None:
+            try:
+                period = gantt_bounds(raw["range"])
+            except ValueError as exc:
+                raise ChartError(f"ポップアップの表示期間が不正です: {exc}") from None
+        for cid, chart in self.charts.items():
+            if not cid.startswith(POPUP_PREFIX):
+                continue
+            own = [r for r in chart.get("ref") or [] if r != oid]
+            chart["ref"] = [oid] if chart.get("type") == "gantt_sel" else [oid, *own]
+        target = self.charts[self.cid]
+        if popup_receive(origin, target) is None:
+            raise ChartError(f"グラフ {self.cid}: 起点 {oid} の条件を受けられません")
+        if match is None and origin.get("type") in GANTT_TYPES:
+            gantt = origin.get("gantt")
+            lot = gantt.get("lot") if isinstance(gantt, dict) else None
+            match = [lot] if isinstance(lot, str) else []
+        return {"origin": oid, "match": match, "range": period}
+
+    def popup_tuples(self) -> Condition:
+        """ガント起点の作業行（同じ作業と確認できたものだけ）から `match` の列の値の組を引く。"""
+        if self._popup_tuples is not None:
+            return self._popup_tuples
+        assert self.popup is not None
+        oid: str = self.popup["origin"]
+        origin = self.charts[oid]
+        d = self.dataset(oid)
+        columns: list[str] = self.popup["match"] or []
+        for name in columns:
+            t = d.types.get(name)
+            if t is None:
+                raise ChartError(
+                    f"起点 {oid} の match の列 {name} がデータ {d.name} にありません"
+                )
+            if not col.is_allowed(t):
+                raise ChartError(f"起点 {oid} の match の列 {name}（{t}）は使えません")
+        mark = self.marks.get(oid)
+        selection = mark.get("selection") if isinstance(mark, dict) else None
+        rows: list[tuple[Any, ...]] = []
+        if (
+            isinstance(selection, dict)
+            and selection.get("data") == origin.get("data")
+            and not gantt_mark_errors(oid, "selection", selection)
+            and columns
+        ):
+            origins = selection["origins"]
+            row_id_sql = self.gantt_columns(d, origin["gantt"])["row_id"]
+            ids = list(dict.fromkeys(o["row_id"] for o in origins))
+            keys = self.gantt_work_keys(d, ids, row_id_sql)
+            ids = [
+                o["row_id"] for o in origins if keys.get(o["row_id"]) == o["work_key"]
+            ]
+            if ids:
+                exprs = ", ".join(
+                    col.normalized_expr(f"h.{col.quote_ident(name)}", d.types[name])
+                    for name in columns
+                )
+                found = {
+                    str(row[0]): tuple(row[1:])
+                    for row in self.cur.execute(
+                        f"SELECT {row_id_sql}, {exprs} FROM {d.table} AS h "
+                        f"WHERE {row_id_sql} IN (SELECT unnest(?::BIGINT[]))",
+                        [[int(i) for i in ids]],
+                    ).fetchall()
+                }
+                seen: set[str] = set()
+                for i in ids:
+                    if i not in found:
+                        continue
+                    values = found[i]
+                    key = json.dumps([to_json_value(v) for v in values], default=str)
+                    if key not in seen:
+                        seen.add(key)
+                        rows.append(values)
+        self._popup_tuples = Condition(
+            oid, None, "tuples", columns=tuple(columns), rows=tuple(rows)
+        )
+        return self._popup_tuples
+
+    def popup_origin_info(self) -> dict[str, Any] | None:
+        """応答の `popup_origin`（見出し用。起点がガントのときだけ。求められなければ None）。"""
+        if self.popup is None:
+            return None
+        origin = self.charts.get(self.popup["origin"])
+        if origin is None or origin.get("type") not in GANTT_TYPES:
+            return None
+        try:
+            cond = self.popup_tuples()
+        except Exception:  # noqa: BLE001 - 組を求められなければ付けない
+            return None
+        return {
+            "columns": list(cond.columns),
+            "values": [[label_of(v) for v in row] for row in cond.rows],
+        }
 
     # --- 設定の参照 ---------------------------------------------------------
 
@@ -476,13 +627,9 @@ class _Query:
 
     def mark_kind(self, cid: str) -> str:
         c = self.charts[cid]
-        if c.get("type") == "line":
-            data, x = c.get("data"), c.get("x")
-            d = self.a.datasets.get(data) if isinstance(data, str) else None
-            t = d.types.get(x) if d is not None and isinstance(x, str) else None
-            if t is not None and col.is_datetime(t):
-                return "range"
-        return "values"
+        data = c.get("data")
+        d = self.a.datasets.get(data) if isinstance(data, str) else None
+        return mark_kind_for(c, d.types if d is not None else {})
 
     # --- 条件の解決 ---------------------------------------------------------
 
@@ -496,7 +643,7 @@ class _Query:
             r = queue.pop(0)
             if r in seen or r not in self.charts:
                 continue
-            if cid == self.cid and r in self.table_flow_filters:
+            if cid == self.cid and r in self.received_rows:
                 continue
             seen.add(r)
             out.append(r)
@@ -505,8 +652,14 @@ class _Query:
 
     def condition_of(self, aid: str) -> Condition | None:
         c = self.charts[aid]
+        if (
+            self.popup is not None
+            and aid == self.popup["origin"]
+            and c.get("type") in GANTT_TYPES
+        ):
+            return self.popup_tuples()
         m = self.marks.get(aid)
-        if c.get("type") not in MARKABLE_TYPES or not isinstance(m, dict):
+        if not emits_marks(c.get("type")) or not isinstance(m, dict):
             return None
         x = c.get("x")
         if not isinstance(x, str):
@@ -530,6 +683,8 @@ class _Query:
         return out
 
     def applicability(self, cond: Condition, cid: str) -> str | None:
+        if cond.kind == "tuples":
+            return self.tuples_applicability(cond, cid)
         if cond.kind == "range" and self.charts[cid].get("type") == "gantt":
             try:
                 start, end = self.gantt_days(cond)
@@ -541,6 +696,7 @@ class _Query:
                 return f"参照先 {cond.src} の日付範囲が不正です: {e}"
             return None
         d = self.dataset(cid)
+        assert cond.column is not None
         t = d.types.get(cond.column)
         if t is None:
             return f"参照先 {cond.src} の条件列 {cond.column} がデータ {d.name} にありません"
@@ -575,6 +731,31 @@ class _Query:
                 return f"参照先 {cond.src} の条件（値）は列 {cond.column}（{t}）に当てられません"
         return None
 
+    def tuples_applicability(self, cond: Condition, cid: str) -> str | None:
+        """`match` の列が載せたグラフのデータにあり、起点と比較でき、値が型に合うか。"""
+        d = self.dataset(cid)
+        origin_types = self.dataset(cond.src).types
+        for index, name in enumerate(cond.columns):
+            t, ot = d.types.get(name), origin_types.get(name)
+            if (
+                t is not None
+                and ot is not None
+                and col.is_allowed(t)
+                and col.is_allowed(ot)
+                and not popup_match_comparable(ot, t)
+            ):
+                return (
+                    f"popups の起点 {cond.src}: match の列 {name} の型が起点（{ot}）と"
+                    f"グラフ {cid}（{t}）で比較できません"
+                )
+            values = tuple(row[index] for row in cond.rows)
+            msg = self.applicability(
+                Condition(cond.src, name, "values", values=values), cid
+            )
+            if msg:
+                return msg
+        return None
+
     def chart_error(self, cid: str) -> str | None:
         if cid in self._err_memo:
             return self._err_memo[cid]
@@ -599,6 +780,12 @@ class _Query:
         parts: list[str] = []
         params: list[Any] = []
         for cond in conds:
+            if cond.kind == "tuples":
+                sql, ps = self.tuples_condition_sql(cond, d, alias)
+                parts.append(sql)
+                params.extend(ps)
+                continue
+            assert cond.column is not None
             t = d.types[cond.column]
             if cond.kind == "range":
                 parts.append(range_condition_sql(cond.column, alias))
@@ -608,6 +795,31 @@ class _Query:
                 parts.append(sql)
                 params.extend(ps)
         return (" AND ".join(parts) if parts else "TRUE"), params
+
+    @staticmethod
+    def tuples_condition_sql(
+        cond: Condition, d: Dataset, alias: str = ""
+    ) -> tuple[str, list[Any]]:
+        """値の組の条件：組ごとに列の値条件を AND し、組どうしを OR でつなぐ（組が無ければ FALSE）。"""
+        groups: list[str] = []
+        params: list[Any] = []
+        for row in cond.rows:
+            parts = []
+            for name, value in zip(cond.columns, row, strict=True):
+                sql, ps = values_condition_sql(name, d.types[name], [value], alias)
+                parts.append(sql)
+                params.extend(ps)
+            groups.append("(" + " AND ".join(parts) + ")")
+        if not groups:
+            return "FALSE", []
+        return "(" + " OR ".join(groups) + ")", params
+
+    def popup_period(self) -> tuple[datetime, datetime] | None:
+        """要求した複製に当てるポップアップの表示期間（無ければ None）。"""
+        if self.popup is None or not self.cid.startswith(POPUP_PREFIX):
+            return None
+        period: tuple[datetime, datetime] | None = self.popup["range"]
+        return period
 
     # --- 実行 ---------------------------------------------------------------
 
@@ -642,8 +854,9 @@ class _Query:
             if self.history is not None:
                 return self.run_gantt_history(self.history)
             return self.run_gantt()
+        spec = CHART_TYPE_SPECS[ctype]
         # 自分の列の検査
-        if ctype != "table":
+        if spec.own_columns == "x":
             self.column_type(cid, c.get("x"), "x")
         if c.get("agg", "count") in ("sum", "mean"):
             t = self.column_type(cid, c.get("agg_column"), "agg_column")
@@ -651,41 +864,57 @@ class _Query:
                 raise ChartError(
                     f"列 {c.get('agg_column')}（{t}）は数値型ではありません（項目 agg_column）"
                 )
-        if ctype == "table":
+        if spec.own_columns == "columns":
             for name in c.get("columns") or []:
                 self.column_type(cid, name, "columns")
-            self.table_flow_filters = self.flow_table_filters(cid)
+        # 受信した選択記述の解決（chart_error の前に決める。ancestors が使う）
+        if any(r.kind != "mark" for r in spec.receives):
+            self.received_rows = self.received_selection_rows(cid)
         # 優先順位 1: error
         err = self.chart_error(cid)
         if err:
             return {"error": err}
-        kind = {
-            "bar": "category",
-            "pareto": "category",
-            "line": "line",
-            "flow": "flow",
-            "table": "table",
-        }[ctype]
         # 優先順位 2: データが0行
         if d.rows == 0:
-            if ctype == "flow" and d.flow_columns and c.get("agg") == "count":
-                return self.run_flow(cid)
-            out: dict[str, Any] = {"kind": kind, "empty": True, "notes": []}
-            if ctype == "table":
-                out.update(
-                    {"columns": list(c.get("columns") or []), "rows": [], "total": 0}
-                )
-                if self.ignored_flow_selections:
-                    out["ignored_flow_selections"] = self.ignored_flow_selections
-            return out
-        if ctype == "flow":
-            return self.run_flow(cid)
+            if spec.empty:
+                return getattr(self, spec.empty)()  # type: ignore[no-any-return]
+            return self.common_empty(cid)
+        assert spec.fetch is not None
+        if spec.logs_in_fetch:
+            return getattr(self, spec.fetch)()  # type: ignore[no-any-return]
         with operation("chart", log=self.a.log, chart=cid, type=ctype):
-            if ctype in ("bar", "pareto"):
-                return self.run_category()
-            if ctype == "line":
-                return self.run_line()
-            return self.run_table()
+            return getattr(self, spec.fetch)()  # type: ignore[no-any-return]
+
+    def common_empty(self, cid: str) -> dict[str, Any]:
+        spec = CHART_TYPE_SPECS[self.charts[cid]["type"]]
+        return {"kind": spec.response_kind, "empty": True, "notes": []}
+
+    def fetch_flow(self) -> dict[str, Any]:
+        return self.run_flow(self.cid)
+
+    def empty_flow(self) -> dict[str, Any]:
+        if self.sequence_columns(self.cid):
+            return self.run_flow(self.cid)
+        return self.common_empty(self.cid)
+
+    def empty_table(self) -> dict[str, Any]:
+        out = self.common_empty(self.cid)
+        out.update(
+            {
+                "columns": list(self.charts[self.cid].get("columns") or []),
+                "rows": [],
+                "total": 0,
+            }
+        )
+        if self.ignored_flow_selections:
+            out["ignored_flow_selections"] = self.ignored_flow_selections
+        return out
+
+    def sequence_columns(self, cid: str) -> tuple[str, str] | None:
+        """作業順方式で数えるときの (製品列, 作業順列)。従来方式（行位置）なら None。"""
+        c = self.charts[cid]
+        d = self.dataset(cid)
+        return d.flow_columns if c.get("agg") == "count" else None
 
     # --- 色分け・差 ---------------------------------------------------------
 
@@ -1022,7 +1251,7 @@ class _Query:
         d = self.dataset(cid)
         x = c["x"]
         xt = d.types[x]
-        flow_columns = d.flow_columns if c.get("agg") == "count" else None
+        flow_columns = self.sequence_columns(cid)
         if flow_columns is not None:
             steps = c["steps"]
             if type(steps) is not int or not 1 <= steps <= 20:
@@ -1456,6 +1685,8 @@ class _Query:
         else:
             ids = list(dict.fromkeys(origin["row_id"] for origin in saved_origins))
             bounds = gantt.get("range", selection["viewport"] if selection else None)
+            if (popup_period := self.popup_period()) is not None:
+                bounds = [to_json_value(dt) for dt in popup_period]
         period = None
         if legacy or bounds is not None:
             try:
@@ -1783,6 +2014,7 @@ class _Query:
             if condition.kind == "range"
         ]
         bounds: tuple[datetime, datetime] | None = None
+        popup_period = self.popup_period()
         if "range" in gantt:
             bounds = gantt_bounds(gantt["range"])
         elif days:
@@ -1792,13 +2024,25 @@ class _Query:
                 datetime.combine(first_day, datetime.min.time()),
                 datetime.combine(final_day + timedelta(days=1), datetime.min.time()),
             )
+        disjoint = False
+        if popup_period is not None:
+            # ポップアップの表示期間。gantt.range は置き換え、日付の条件とは重なりを取る
+            if bounds is None or "range" in gantt:
+                bounds = popup_period
+            else:
+                overlap = (
+                    max(bounds[0], popup_period[0]),
+                    min(bounds[1], popup_period[1]),
+                )
+                disjoint = overlap[0] >= overlap[1]
+                bounds = popup_period if disjoint else overlap
         if bounds and bounds[0] < bounds[1]:
             result["range"] = [to_json_value(dt) for dt in bounds]
-        if d.rows == 0:
+        if d.rows == 0 or disjoint:
             return result
         with operation("chart", log=self.a.log, chart=cid, type="gantt"):
             where, params = self.where(
-                [cd for cd in conditions if cd.kind == "values"], cid, "h"
+                [cd for cd in conditions if cd.kind in ("values", "tuples")], cid, "h"
             )
             rows = self.gantt_rows(
                 d, gantt, lane, color, hover_columns, where, params, bounds
@@ -1957,29 +2201,34 @@ class _Query:
 
     # --- テーブル -------------------------------------------------------------
 
-    def flow_table_filters(self, cid: str) -> dict[str, tuple[str, list[Any]]]:
-        table = self.charts[cid]
-        filters: dict[str, tuple[str, list[Any]]] = {}
-        for source_id in table["ref"]:
+    def received_selection_rows(self, cid: str) -> dict[str, tuple[str, list[Any]]]:
+        """直接の参照元が発信した選択記述（mark 以外）を、行 ID の副問い合わせにする。"""
+        chart = self.charts[cid]
+        rows: dict[str, tuple[str, list[Any]]] = {}
+        for source_id in chart["ref"]:
             source = self.charts.get(source_id)
-            selection = self.flow_selections.get(source_id)
+            if source is None or source_id not in self.flow_selections:
+                continue
+            kind = reference_kind(chart, source)
+            spec = chart_spec(source.get("type"))
             if (
-                source is None
-                or source.get("type") != "flow"
-                or not reference_allowed(table, source)
-                or source_id not in self.flow_selections
+                kind is None
+                or kind == "mark"
+                or spec is None
+                or not spec.selection_rows
             ):
                 continue
-            rows = (
-                self.selected_flow_rows(source_id, selection)
+            selection = self.flow_selections[source_id]
+            resolved = (
+                getattr(self, spec.selection_rows)(source_id, selection)
                 if isinstance(selection, dict)
                 else None
             )
-            if rows is None:
+            if resolved is None:
                 self.ignored_flow_selections.append(source_id)
             else:
-                filters[source_id] = rows
-        return filters
+                rows[source_id] = resolved
+        return rows
 
     def selected_flow_rows(
         self, cid: str, selection: dict[str, Any]
@@ -2043,7 +2292,8 @@ class _Query:
         ):
             return None
 
-        if d.flow_columns is None:
+        sequence = self.sequence_columns(cid)
+        if sequence is None:
             ranges = [
                 cond for cond in self.active_conditions(cid) if cond.kind == "range"
             ]
@@ -2062,7 +2312,7 @@ class _Query:
                 [*range_params, *step_params, *color_params],
             )
 
-        scope = self.sequence_flow_rows(cid, bases, *d.flow_columns, color, offset)
+        scope = self.sequence_flow_rows(cid, bases, *sequence, color, offset)
         ctes = f"WITH base AS MATERIALIZED ({scope.base})"
         source = "base"
         params = [*scope.base_params]
@@ -2084,9 +2334,9 @@ class _Query:
         columns = list(c.get("columns") or [])
         conds = self.active_conditions(cid)
         wsql, wparams = self.where(conds, cid)
-        if self.table_flow_filters and d.input_order is not None:
+        if self.received_rows and d.input_order is not None:
             row_id = col.quote_ident(d.input_order)
-            for sql, params in self.table_flow_filters.values():
+            for sql, params in self.received_rows.values():
                 wsql += f" AND {row_id} IN ({sql})"
                 wparams.extend(params)
         for name, text in c["table_filters"].items():
@@ -2115,7 +2365,7 @@ class _Query:
             direction = "DESC" if sort["direction"] == "desc" else "ASC"
             order = f"{ref} {direction} NULLS LAST, {order}"
         tail = f"FROM {d.table} WHERE {wsql} ORDER BY {order} LIMIT ?"
-        if self.table_flow_filters:
+        if self.received_rows:
             counted = self.cur.execute(
                 f"SELECT count(*) OVER (), {qcols} {tail}", [*wparams, TABLE_ROW_LIMIT]
             ).fetchall()
