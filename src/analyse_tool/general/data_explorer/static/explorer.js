@@ -982,7 +982,8 @@ async function renderGanttHistory(history, response, current, requestId) {
   }
   if (!current()) return;
   history.lowerLabels = labels;
-  history.aligned = key;
+  // key は react の前の幅で計算した値。react が幅を測り直さないことがあるので、実幅が合うときだけ記録する
+  history.aligned = lower._fullLayout?.width === lower.clientWidth ? key : null;
   lower.style.visibility = "";
   status.textContent = "";
 }
