@@ -38,7 +38,9 @@ extend-exclude = ["docs/reference", ".claude/skills/gstack"]
 
 [tool.mypy]
 mypy_path = "src"
-exclude = ["^docs/reference/", "^\\.claude/skills/gstack/"]
+# tests/dev_metrics/aggregate/conftest.py は tests/general/data_explorer/conftest.py と同名のモジュールになり
+# mypy が止まる（Duplicate module named "conftest"）ため外す（pytest は別々に読み込める）。
+exclude = ["^docs/reference/", "^\\.claude/skills/gstack/", "^tests/dev_metrics/aggregate/conftest\\.py$"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src", "."]
