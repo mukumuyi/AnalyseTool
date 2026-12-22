@@ -893,7 +893,7 @@ class _Query:
         return self.run_flow(self.cid)
 
     def empty_flow(self) -> dict[str, Any]:
-        if self.sequence_columns(self.cid):
+        if self.sequence_columns(self.cid) is not None:
             return self.run_flow(self.cid)
         return self.common_empty(self.cid)
 
@@ -910,11 +910,18 @@ class _Query:
             out["ignored_flow_selections"] = self.ignored_flow_selections
         return out
 
-    def sequence_columns(self, cid: str) -> tuple[str, str] | None:
+    def sequence_columns(self, cid: str) -> tuple[str | None, str] | None:
         """作業順方式で数えるときの (製品列, 作業順列)。従来方式（行位置）なら None。"""
         c = self.charts[cid]
         d = self.dataset(cid)
-        return d.flow_columns if c.get("agg") == "count" else None
+        if c.get("agg") != "count" or not d.has_steps:
+            return None
+        if d.flow_columns is not None:
+            return d.flow_columns
+        sequence = d.sequence_column
+        if sequence is not None and col.is_integer(d.types[sequence]):
+            return None, sequence
+        return None
 
     # --- 色分け・差 ---------------------------------------------------------
 
@@ -1377,7 +1384,7 @@ class _Query:
         self,
         cid: str,
         base_vals: list[Any],
-        product: str,
+        product: str | None,
         sequence: str,
         color: str | None,
         offset: int | None = None,
@@ -1389,20 +1396,22 @@ class _Query:
         conds = self.active_conditions(cid)
         base_where, base_params = self.where(conds, cid, "h")
         work_where, work_params = values_condition_sql(x, types[x], base_vals, "h")
-        neighbor_where, neighbor_params = self.where(
-            [cd for cd in conds if cd.kind == "range" or cd.column == product], cid, "h"
-        )
+        neighbor_conds = [
+            cd
+            for cd in conds
+            if cd.kind == "range" or (product is not None and cd.column == product)
+        ]
+        neighbor_where, neighbor_params = self.where(neighbor_conds, cid, "h")
         work_expr = col.normalized_expr("h." + col.quote_ident(x), types[x])
         if col.is_text(types[x]):
             work_expr = f'({work_expr}) COLLATE "binary"'
-        # 両側に同じ単一製品の条件がある場合、結合キーから製品列を省ける。
-        single_product = any(
-            cd.column == product and cd.kind == "values" and len(cd.values) == 1
-            for cd in conds
-        )
         product_expr = "NULL"
         product_join = ""
-        if not single_product:
+        # 両側に同じ単一製品の条件がある場合、結合キーから製品列を省ける。
+        if product is not None and not any(
+            cd.column == product and cd.kind == "values" and len(cd.values) == 1
+            for cd in neighbor_conds
+        ):
             product_expr = col.normalized_expr(
                 "h." + col.quote_ident(product), types[product]
             )
@@ -1451,7 +1460,7 @@ class _Query:
         )
 
     def run_sequence_flow(
-        self, cid: str, base_vals: list[Any], product: str, sequence: str
+        self, cid: str, base_vals: list[Any], product: str | None, sequence: str
     ) -> dict[str, Any]:
         d = self.dataset(cid)
         if d.rows == 0:
