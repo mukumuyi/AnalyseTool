@@ -516,9 +516,12 @@ class _Query:
                 period = gantt_bounds(raw["range"])
             except ValueError as exc:
                 raise ChartError(f"ポップアップの表示期間が不正です: {exc}") from None
+        # 起点への暗黙の参照を足す前の、明示の参照（#121）
+        refs: dict[str, list[str]] = {}
         for cid, chart in self.charts.items():
             if not cid.startswith(POPUP_PREFIX):
                 continue
+            refs[cid] = list(chart.get("ref") or [])
             own = [r for r in chart.get("ref") or [] if r != oid]
             chart["ref"] = [oid] if chart.get("type") == "gantt_sel" else [oid, *own]
         target = self.charts[self.cid]
@@ -528,7 +531,51 @@ class _Query:
             gantt = origin.get("gantt")
             lot = gantt.get("lot") if isinstance(gantt, dict) else None
             match = [lot] if isinstance(lot, str) else []
-        return {"origin": oid, "match": match, "range": period}
+        return {"origin": oid, "match": match, "range": period, "refs": refs}
+
+    def gantt_display_lane(self, cid: str) -> str | None:
+        """ガントの実際の表示レーン（マスク列が無い mask は設備別）。"""
+        gantt = self.charts[cid].get("gantt")
+        d = self.a.datasets.get(str(self.charts[cid].get("data")))
+        if not isinstance(gantt, dict) or d is None:
+            return None
+        lane = gantt.get("lane")
+        if lane == "mask" and gantt.get("mask") not in d.types:
+            return "equipment"
+        return lane if isinstance(lane, str) else None
+
+    def traces_popup_lot(self, cid: str) -> bool:
+        """装置レーンのガントから起点のロット列だけで照合して開いた、要求先の通常ガントか（#121）。
+
+        この受信先では、起点から暗黙に届く上流の値条件を使わない。
+        """
+        if self.popup is None or cid != self.cid or not cid.startswith(POPUP_PREFIX):
+            return False
+        oid: str = self.popup["origin"]
+        origin = self.charts[oid]
+        if (
+            origin.get("type") not in GANTT_TYPES
+            or self.charts[cid].get("type") != "gantt"
+            or self.gantt_display_lane(oid) != "equipment"
+            or self.gantt_display_lane(cid) not in ("equipment", "lot")
+        ):
+            return False
+        lot = origin["gantt"].get("lot")
+        return isinstance(lot, str) and self.popup["match"] == [lot]
+
+    def explicit_ancestors(self, cid: str) -> set[str]:
+        """起点への暗黙の参照を使わずに、`cid` の参照だけをたどって届くグラフ。"""
+        assert self.popup is not None
+        refs: dict[str, list[str]] = self.popup["refs"]
+        queue = list(refs.get(cid, []))
+        seen: set[str] = set()
+        while queue:
+            r = queue.pop(0)
+            if r in seen or r not in self.charts:
+                continue
+            seen.add(r)
+            queue.extend(refs.get(r, self.charts[r].get("ref") or []))
+        return seen
 
     def popup_tuples(self) -> Condition:
         """ガント起点の作業行（同じ作業と確認できたものだけ）から `match` の列の値の組を引く。"""
@@ -676,9 +723,15 @@ class _Query:
     def active_conditions(self, cid: str) -> list[Condition]:
         """`cid` に当てる条件（連鎖をさかのぼった全てのマーキング。エラー中のグラフのものは除く）。"""
         out: list[Condition] = []
-        for aid in self.ancestors(cid):
+        ancestors = self.ancestors(cid)
+        explicit = self.explicit_ancestors(cid) if self.traces_popup_lot(cid) else None
+        for aid in ancestors:
             cond = self.condition_of(aid)
-            if cond is not None and self.chart_error(aid) is None:
+            if cond is None:
+                continue
+            if explicit is not None and cond.kind == "values" and aid not in explicit:
+                continue
+            if self.chart_error(aid) is None:
                 out.append(cond)
         return out
 
@@ -2023,18 +2076,30 @@ class _Query:
             if condition.kind == "range"
         ]
         bounds: tuple[datetime, datetime] | None = None
+        day_bounds: tuple[datetime, datetime] | None = None
         popup_period = self.popup_period()
-        if "range" in gantt:
-            bounds = gantt_bounds(gantt["range"])
-        elif days:
+        if days:
             first_day = max(start for start, _ in days)
             final_day = min(end for _, end in days)
-            bounds = (
+            day_bounds = (
                 datetime.combine(first_day, datetime.min.time()),
                 datetime.combine(final_day + timedelta(days=1), datetime.min.time()),
             )
+        if "range" in gantt:
+            bounds = gantt_bounds(gantt["range"])
+        else:
+            bounds = day_bounds
         disjoint = False
-        if popup_period is not None:
+        fetch_bounds: tuple[datetime, datetime] | None = None
+        if day_bounds is not None and self.traces_popup_lot(cid):
+            # #121: 横軸は選んだ期間のまま、取得は日付の条件との共通部分にする
+            bounds = popup_period or bounds or day_bounds
+            fetch_bounds = (
+                max(bounds[0], day_bounds[0]),
+                min(bounds[1], day_bounds[1]),
+            )
+            disjoint = popup_period is not None and fetch_bounds[0] >= fetch_bounds[1]
+        elif popup_period is not None:
             # ポップアップの表示期間。gantt.range は置き換え、日付の条件とは重なりを取る
             if bounds is None or "range" in gantt:
                 bounds = popup_period
@@ -2047,6 +2112,7 @@ class _Query:
                 bounds = popup_period if disjoint else overlap
         if bounds and bounds[0] < bounds[1]:
             result["range"] = [to_json_value(dt) for dt in bounds]
+        fetch_bounds = fetch_bounds or bounds
         if d.rows == 0 or disjoint:
             return result
         with operation("chart", log=self.a.log, chart=cid, type="gantt"):
@@ -2054,7 +2120,7 @@ class _Query:
                 [cd for cd in conditions if cd.kind in ("values", "tuples")], cid, "h"
             )
             rows = self.gantt_rows(
-                d, gantt, lane, color, hover_columns, where, params, bounds
+                d, gantt, lane, color, hover_columns, where, params, fetch_bounds
             )
             invalid, omitted_lanes, omitted_intervals = rows[0][:3]
             if invalid:
@@ -2104,7 +2170,7 @@ class _Query:
                     actual_end,
                     series_value,
                     [label_of(value) for value in hover],
-                    bounds,
+                    fetch_bounds,
                 )
                 result["intervals"].append(interval)
             result["empty"] = not picked
