@@ -545,9 +545,10 @@ class _Query:
         return lane if isinstance(lane, str) else None
 
     def traces_popup_lot(self, cid: str) -> bool:
-        """装置レーンのガントから起点のロット列だけで照合して開いた、要求先の通常ガントか（#121）。
+        """装置レーンのガントから起点のロット列だけで照合して開いた、要求先の受信先か（#121・#131）。
 
-        この受信先では、起点から暗黙に届く上流の値条件を使わない。
+        受信先は通常ガントと明細表。起点から暗黙に届く上流の条件のうち、
+        通常ガントは値条件を、明細表は起点の照合以外を使わない。
         """
         if self.popup is None or cid != self.cid or not cid.startswith(POPUP_PREFIX):
             return False
@@ -555,13 +556,21 @@ class _Query:
         origin = self.charts[oid]
         if (
             origin.get("type") not in GANTT_TYPES
-            or self.charts[cid].get("type") != "gantt"
             or self.gantt_display_lane(oid) != "equipment"
-            or self.gantt_display_lane(cid) not in ("equipment", "lot")
+            or not self.popup_lot_drops(cid)
+            or (
+                self.charts[cid].get("type") in GANTT_TYPES
+                and self.gantt_display_lane(cid) not in ("equipment", "lot")
+            )
         ):
             return False
         lot = origin["gantt"].get("lot")
         return isinstance(lot, str) and self.popup["match"] == [lot]
+
+    def popup_lot_drops(self, cid: str) -> tuple[str, ...]:
+        """`cid` の種類が、ロット照合のポップアップで使わない条件の種類。"""
+        spec = CHART_TYPE_SPECS.get(str(self.charts[cid].get("type")))
+        return spec.popup_lot_drops if spec else ()
 
     def explicit_ancestors(self, cid: str) -> set[str]:
         """起点への暗黙の参照を使わずに、`cid` の参照だけをたどって届くグラフ。"""
@@ -725,13 +734,17 @@ class _Query:
         out: list[Condition] = []
         ancestors = self.ancestors(cid)
         explicit = self.explicit_ancestors(cid) if self.traces_popup_lot(cid) else None
+        dropped = self.popup_lot_drops(cid)
         for aid in ancestors:
             cond = self.condition_of(aid)
             if cond is None:
                 continue
-            if explicit is not None and cond.kind == "values" and aid not in explicit:
+            if explicit is not None and cond.kind in dropped and aid not in explicit:
                 continue
-            if self.chart_error(aid) is None:
+            # 循環参照はここで例外になる。起点のロット照合は、起点がエラーでも外さない
+            # （外すと全ロットが出る。#131）
+            failed = self.chart_error(aid) is not None
+            if not failed or (explicit is not None and cond.kind == "tuples"):
                 out.append(cond)
         return out
 

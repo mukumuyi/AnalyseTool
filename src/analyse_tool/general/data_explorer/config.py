@@ -57,6 +57,8 @@ class ChartTypeSpec:
     # 取得方法が作業ログ（operation "chart"）の範囲を自分で持つ（前後工程）
     selection_rows: str | None = None
     # 発信する選択記述を、同じデータの行 ID の副問い合わせ (sql, params) に変える `_Query` のメソッド名
+    popup_lot_drops: tuple[str, ...] = ()
+    # ロット列で照合して開いたポップアップで、起点から暗黙に届いても使わない条件の種類（#121・#131）
 
 
 _MARK = Receive("mark", False)
@@ -99,8 +101,9 @@ CHART_TYPE_SPECS: dict[str, ChartTypeSpec] = {
         response_kind="table",
         own_columns="columns",
         empty="empty_table",
+        popup_lot_drops=("values", "range"),
     ),
-    "gantt": ChartTypeSpec("selection", (_MARK,)),
+    "gantt": ChartTypeSpec("selection", (_MARK,), popup_lot_drops=("values",)),
     "gantt_sel": ChartTypeSpec("selection", (Receive("selection", True),)),
 }
 CHART_TYPES = tuple(CHART_TYPE_SPECS)
