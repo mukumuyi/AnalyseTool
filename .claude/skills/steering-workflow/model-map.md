@@ -6,6 +6,7 @@
 | --- | --- | --- | --- | --- | --- |
 | 2026-12-06 設計時点の候補 | Codex | 実行面の候補を確認 | Sol Medium | Astra Medium | Astra High |
 | 2026-12-06 設計時点の候補 | Claude Code CLI／Action | Haiku（利用可能時） | Sonnet | Opus | 高 effort を選べる Opus |
+| 2026-12-26 実機で確認（世代は Sonnet 5.6・Opus 5.6。強度は未確認） | Claude Code クラウド | haiku（未確認） | sonnet・medium（モデルは確認済み、強度は未確認） | opus・medium（モデルは確認済み、強度は未確認） | opus・high（未確認） |
 | 2026-12-06 設計時点の候補 | ChatGPT | 本人が確認 | 本人が確認 | 本人が確認 | 本人が確認 |
 
 候補はモデルの更新や実測に合わせて見直し、確認日・実行面・選択可能な強度を更新する。各サービスで能力・消費・実案件への適性を確認する。
