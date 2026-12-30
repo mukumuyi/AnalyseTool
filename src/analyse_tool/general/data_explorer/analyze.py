@@ -38,12 +38,15 @@ from analyse_tool.general.data_explorer.config import (
     gantt_errors,
     gantt_mark_errors,
     gantt_row_id,
+    is_mark_pair,
     mark_kind_for,
     popup_match_comparable,
     popup_receive,
     reference_errors,
     reference_kind,
     with_defaults,
+    x_columns,
+    x_errors,
 )
 from analyse_tool.general.data_explorer.process import COLOR_LIMIT, Dataset
 from analyse_tool.general.data_explorer.timing import measure
@@ -243,12 +246,15 @@ def select_steps(
 @dataclass(frozen=True)
 class Condition:
     src: str  # マーキングしたグラフ
-    column: str | None  # tuples は None（単一の列を前提にする分岐に入れない）
-    kind: str  # "values" | "range" | "tuples"
+    column: (
+        str | None
+    )  # tuples・mark_tuples は None（単一の列を前提にする分岐に入れない）
+    kind: str  # "values" | "range" | "tuples" | "mark_tuples"
     values: tuple[Any, ...] = ()
     start: str | None = None
     end: str | None = None
     # tuples（ポップアップのガント起点の `match`）：列と、起点の作業ごとの値の組
+    # mark_tuples（横軸が複数列の棒・パレートのマーク）：列と、マークした値の組
     columns: tuple[str, ...] = ()
     rows: tuple[tuple[Any, ...], ...] = ()
 
@@ -718,6 +724,8 @@ class _Query:
         if not emits_marks(c.get("type")) or not isinstance(m, dict):
             return None
         x = c.get("x")
+        if isinstance(x, list):
+            return self.mark_tuples_condition(aid, m)
         if not isinstance(x, str):
             return None
         if self.mark_kind(aid) == "range":
@@ -728,6 +736,46 @@ class _Query:
         if not isinstance(vals, list) or not vals:
             return None
         return Condition(aid, x, "values", values=tuple(vals))
+
+    def mark_tuples_condition(self, aid: str, mark: dict[str, Any]) -> Condition | None:
+        """横軸が複数列のグラフのマーク。`x` が誤りなら条件にしない。
+
+        Raises:
+            ChartError: マークが列数ぶんの値の組でない（絞り込みを黙って外さない）。
+        """
+        c = self.charts[aid]
+        if self.x_problem(aid) is not None:
+            return None
+        values = mark.get("values")
+        if values is None or values == []:
+            return None
+        columns = x_columns(c)
+        if not isinstance(values, list) or not all(
+            is_mark_pair(v, len(columns)) for v in values
+        ):
+            raise ChartError(f"参照先 {aid} のマーキングが横軸の列数と合いません")
+        return Condition(
+            aid,
+            None,
+            "mark_tuples",
+            columns=tuple(columns),
+            rows=tuple(tuple(v) for v in values),
+        )
+
+    def x_problem(self, cid: str) -> str | None:
+        """列のリストで書いた横軸の誤り（書き方・データに無い列・使えない型）。"""
+        c = self.charts[cid]
+        if not isinstance(c.get("x"), list):
+            return None
+        errors = x_errors(cid, c)
+        if errors:
+            return "\n".join(errors)
+        try:
+            for name in x_columns(c):
+                self.column_type(cid, name, "x")
+        except ChartError as e:
+            return str(e)
+        return None
 
     def active_conditions(self, cid: str) -> list[Condition]:
         """`cid` に当てる条件（連鎖をさかのぼった全てのマーキング。エラー中のグラフのものは除く）。"""
@@ -751,6 +799,15 @@ class _Query:
     def applicability(self, cond: Condition, cid: str) -> str | None:
         if cond.kind == "tuples":
             return self.tuples_applicability(cond, cid)
+        if cond.kind == "mark_tuples":
+            for index, name in enumerate(cond.columns):
+                values = tuple(row[index] for row in cond.rows)
+                msg = self.applicability(
+                    Condition(cond.src, name, "values", values=values), cid
+                )
+                if msg:
+                    return msg
+            return None
         if cond.kind == "range" and self.charts[cid].get("type") == "gantt":
             try:
                 start, end = self.gantt_days(cond)
@@ -831,6 +888,8 @@ class _Query:
             msg = (
                 f"グラフ {cid}: データ {self.charts[cid].get('data')} が見つかりません"
             )
+        elif (problem := self.x_problem(cid)) is not None:
+            msg = problem
         else:
             for cond in self.active_conditions(cid):
                 msg = self.applicability(cond, cid)
@@ -846,7 +905,7 @@ class _Query:
         parts: list[str] = []
         params: list[Any] = []
         for cond in conds:
-            if cond.kind == "tuples":
+            if cond.kind in ("tuples", "mark_tuples"):
                 sql, ps = self.tuples_condition_sql(cond, d, alias)
                 parts.append(sql)
                 params.extend(ps)
@@ -895,8 +954,10 @@ class _Query:
         ctype = c.get("type")
         if ctype not in CHART_TYPES:
             raise ChartError(f"グラフ {cid}: 種類 {ctype} は使えません")
-        errors = chart_display_errors(cid, c) + flow_reference_errors(
-            cid, c, self.charts
+        errors = (
+            chart_display_errors(cid, c)
+            + x_errors(cid, c)
+            + flow_reference_errors(cid, c, self.charts)
         )
         if errors:
             raise ChartError("\n".join(errors))
@@ -923,7 +984,9 @@ class _Query:
         spec = CHART_TYPE_SPECS[ctype]
         # 自分の列の検査
         if spec.own_columns == "x":
-            self.column_type(cid, c.get("x"), "x")
+            names: list[Any] = x_columns(c) or [c.get("x")]
+            for name in names:
+                self.column_type(cid, name, "x")
         if c.get("agg", "count") in ("sum", "mean"):
             t = self.column_type(cid, c.get("agg_column"), "agg_column")
             if not col.is_numeric(t):
@@ -1073,9 +1136,13 @@ class _Query:
         cid = self.cid
         c = self.charts[cid]
         d = self.dataset(cid)
-        x = c["x"]
-        xt = d.types[x]
-        X = col.normalized_expr(col.quote_ident(x), xt)
+        columns = x_columns(c)
+        xts = [d.types[name] for name in columns]
+        Xs = [
+            col.normalized_expr(col.quote_ident(name), t)
+            for name, t in zip(columns, xts, strict=True)
+        ]
+        X, xt, n = Xs[0], xts[0], len(columns)
         color, series, notes = self.color_setup(cid)
         selectable, diff_on, m, s = self.diff_setup(cid, color, series, notes)
         diff_on = diff_on and selectable
@@ -1118,6 +1185,8 @@ class _Query:
         )
         # 値の種類が多い横軸（日時など）でも速いよう、全カテゴリの系列の値のリストは作らない。
         # 並び順キーで上位N件を先に決め、そのN件だけ系列ごとの値を集める（集計の途中結果は MATERIALIZED で1回だけ作る）。
+        # 設定ファイルの top_n は上限を設けていないので、LIMIT に渡せる INT64 の範囲に収める
+        limit = min(int(c.get("top_n", 30)), col.INT64_MAX)
         sql = f"""
             WITH g AS MATERIALIZED (
                 SELECT {X} AS x, {C} AS c, {self.agg_sql(cid)} AS v
@@ -1136,12 +1205,25 @@ class _Query:
             )
             SELECT x, vals, d, ncat, keysum, key FROM joined ORDER BY {order}
         """
-        params: list[Any] = list(wparams)
-        if diff_on:
-            params += [_param(m), _param(s)]
-        # 設定ファイルの top_n は上限を設けていないので、LIMIT に渡せる INT64 の範囲に収める
-        params.append(min(int(c.get("top_n", 30)), col.INT64_MAX))
-        rows = self.cur.execute(sql, params).fetchall()
+        diff_params: list[Any] = [_param(m), _param(s)] if diff_on else []
+        params: list[Any] = [*wparams, *diff_params, limit]
+        if n > 1:
+            sql, params = self.multi_category_sql(
+                xs=Xs,
+                types=xts,
+                color_expr=C,
+                where=(wsql, wparams),
+                filters=(filters, diff_params),
+                dexpr=dexpr,
+                key=key,
+                grouped=not is_pareto,
+                by_name=not is_pareto and c.get("sort") == "name",
+                limit=limit,
+            )
+        rows = [
+            (tuple(row[:n]), *row[n:])
+            for row in self.cur.execute(sql, params).fetchall()
+        ]
         base: dict[str, Any] = {
             "kind": "category",
             "series": self.series_json(series, color),
@@ -1161,15 +1243,19 @@ class _Query:
         cats = []
         cumulative: list[float] | None = [] if is_pareto else None
         running = 0.0
-        for xv, vals, dv, _n, _ks, keyv in rows:
-            cats.append(
-                {
-                    "value": to_json_value(xv),
-                    "label": label_of(xv),
-                    "values": self.values_by_series(vals, series, color, agg),
-                    "diff": to_json_number(dv) if diff_on else None,
-                }
-            )
+        for xvs, vals, dv, _n, _ks, keyv in rows:
+            labels = [label_of(v) for v in xvs]
+            entry = {
+                "value": to_json_value(xvs[0])
+                if n == 1
+                else [to_json_value(v) for v in xvs],
+                "label": " / ".join(labels),
+                "values": self.values_by_series(vals, series, color, agg),
+                "diff": to_json_number(dv) if diff_on else None,
+            }
+            if n > 1:
+                entry["labels"] = labels
+            cats.append(entry)
             if cumulative is not None:
                 running += float(keyv or 0)
                 cumulative.append(running / float(keysum) * 100 if keysum else 0.0)
@@ -1188,6 +1274,97 @@ class _Query:
             }
         )
         return base
+
+    def multi_category_sql(
+        self,
+        *,
+        xs: list[str],
+        types: list[str],
+        color_expr: str,
+        where: tuple[str, list[Any]],
+        filters: tuple[str, list[Any]],
+        dexpr: str,
+        key: str,
+        grouped: bool,
+        by_name: bool,
+        limit: int,
+    ) -> tuple[str, list[Any]]:
+        """横軸が複数列の棒・パレートの SQL とパラメータ。
+
+        列は x0…、行は「x0…, vals, d, ncat, keysum, key」。`grouped`（棒）は、前から m 列で
+        元の行から集計し直した値の順で、まとまりを並べる（1列目だけのグラフの順と一致する）。
+        """
+        cid = self.cid
+        table = self.dataset(cid).table
+        n = len(xs)
+        names = [f"x{i}" for i in range(n)]
+        # 欠損と文字列 `(NULL)` は名前順で同じになるので、`IS NULL` で分ける
+        by = [
+            f"{col.name_order_sql(name, t)}, {name} IS NULL"
+            for name, t in zip(names, types, strict=True)
+        ]
+        params: list[Any] = []
+        ctes: list[str] = []
+
+        def level(m: int, suffix: str) -> None:
+            """前から m 列で集計した `g`・`k`（比べる値 `key`）を足す。"""
+            cols = ", ".join(names[:m])
+            select = ", ".join(f"{xs[i]} AS {names[i]}" for i in range(m))
+            ctes.append(
+                f"g{suffix} AS MATERIALIZED (SELECT {select}, {color_expr} AS c, "
+                f"{self.agg_sql(cid)} AS v FROM {table} WHERE {where[0]} "
+                f"GROUP BY {', '.join(str(i + 1) for i in range(m + 1))})"
+            )
+            params.extend(where[1])
+            ctes.append(
+                f"cat{suffix} AS (SELECT {cols}, sum(v) AS tot {filters[0]} "
+                f"FROM g{suffix} GROUP BY {cols})"
+            )
+            params.extend(filters[1])
+            ctes.append(
+                f"d{suffix} AS (SELECT {cols}, {dexpr} AS d, tot FROM cat{suffix})"
+            )
+            ctes.append(
+                f"k{suffix} AS MATERIALIZED (SELECT {cols}, d, {key} AS key FROM d{suffix})"
+            )
+
+        def same(other: str, m: int) -> str:
+            return " AND ".join(
+                f"{other}.{name} IS NOT DISTINCT FROM top.{name}" for name in names[:m]
+            )
+
+        level(n, "")
+        name_order = ", ".join(by)
+        pick = name_order if by_name else f"key DESC, {name_order}"
+        ctes.append(f"top AS (SELECT * FROM k ORDER BY {pick} LIMIT ?)")
+        params.append(limit)
+        ctes.append("stats AS (SELECT count(*) AS ncat, sum(key) AS keysum FROM k)")
+        depth = n - 1 if grouped else 0
+        for m in range(1, depth + 1):
+            level(m, str(m))
+        selected = ", ".join(f"top.{name} AS {name}" for name in names)
+        group_keys = "".join(f", k{m}.key AS key{m}" for m in range(1, depth + 1))
+        joins = "".join(
+            f" JOIN k{m} ON {same(f'k{m}', m)}" for m in range(1, depth + 1)
+        )
+        ctes.append(
+            f"joined AS (SELECT {selected}, top.d AS d, top.key AS key, "
+            f"stats.ncat AS ncat, stats.keysum AS keysum{group_keys}, "
+            "list(struct_pack(c := g.c, v := g.v)) AS vals "
+            f"FROM top CROSS JOIN stats JOIN g ON {same('g', n)}{joins} GROUP BY ALL)"
+        )
+        order = []
+        for m in range(1, depth + 1):
+            order.append(f"key{m} DESC, {by[m - 1]}")
+        if grouped:
+            order.append(f"key DESC, {by[n - 1]}")
+        else:
+            order.append(pick)
+        sql = (
+            f"WITH {', '.join(ctes)} SELECT {', '.join(names)}, vals, d, ncat, keysum, key "
+            f"FROM joined ORDER BY {', '.join(order)}"
+        )
+        return sql, params
 
     # --- 折れ線 ---------------------------------------------------------------
 
@@ -1306,12 +1483,19 @@ class _Query:
         seen: set[tuple[bool, str]] = set()
         for r in c.get("ref") or []:
             rc = self.charts.get(r)
-            if rc is None or rc.get("x") != x or self.chart_error(r) is not None:
+            if rc is None or x not in x_columns(rc) or self.chart_error(r) is not None:
                 continue
             cond = self.condition_of(r)
-            if cond is None or cond.kind != "values":
+            if cond is None:
                 continue
-            for v in cond.values:
+            if cond.kind == "mark_tuples":
+                index = cond.columns.index(x)
+                values: tuple[Any, ...] = tuple(row[index] for row in cond.rows)
+            elif cond.kind == "values":
+                values = cond.values
+            else:
+                continue
+            for v in values:
                 if _vkey(v) not in seen:
                     seen.add(_vkey(v))
                     base_vals.append(v)
@@ -2130,7 +2314,13 @@ class _Query:
             return result
         with operation("chart", log=self.a.log, chart=cid, type="gantt"):
             where, params = self.where(
-                [cd for cd in conditions if cd.kind in ("values", "tuples")], cid, "h"
+                [
+                    cd
+                    for cd in conditions
+                    if cd.kind in ("values", "tuples", "mark_tuples")
+                ],
+                cid,
+                "h",
             )
             rows = self.gantt_rows(
                 d, gantt, lane, color, hover_columns, where, params, fetch_bounds

@@ -245,11 +245,20 @@ class Explorer:
         close_duckdb(self.con, self.tmpdir)
 
 
+def _with_deferred(e: ConfigError, cfg: ExplorerConfig) -> ConfigError:
+    """データの準備で止まったときも、保留した設定の誤りを示す。"""
+    missing = [m for m in cfg.deferred_errors if m not in e.messages]
+    return ConfigError(e.messages + missing) if missing else e
+
+
 def build_explorer(cfg: ExplorerConfig) -> Explorer:
     """CLI 用に、加工済みデータを再利用または作成して Explorer を返す。"""
     timing = TimingLog(cfg.path) if cfg.performance_timing else None
     with collect(timing), measure("startup.total"):
-        con, tmpdir, datasets = open_or_build(cfg)
+        try:
+            con, tmpdir, datasets = open_or_build(cfg)
+        except ConfigError as e:
+            raise _with_deferred(e, cfg) from e
         try:
             return Explorer(cfg, con, tmpdir, datasets, timing)
         except BaseException:
@@ -264,8 +273,11 @@ def create_explorer(config_path: str | Path) -> Explorer:
     with collect(timing), measure("startup.total"):
         con, tmpdir = _open_duckdb()
         try:
-            datasets = build_tables(con, cfg)
-            validate_charts(cfg, con, datasets)
+            try:
+                datasets = build_tables(con, cfg)
+                validate_charts(cfg, con, datasets)
+            except ConfigError as e:
+                raise _with_deferred(e, cfg) from e
             return Explorer(cfg, con, tmpdir, datasets, timing)
         except BaseException:
             close_duckdb(con, tmpdir)

@@ -29,6 +29,8 @@ from analyse_tool.general.data_explorer.config import (
     chart_display_errors,
     check_charts,
     reference_errors,
+    x_columns,
+    x_errors,
 )
 from analyse_tool.general.data_explorer.io import RUNTIME_CATALOG
 from analyse_tool.general.data_explorer.process import (
@@ -503,6 +505,7 @@ def _request_errors(charts: dict[str, Any], marks: dict[str, Any]) -> list[str]:
                 errors.append(f"グラフ {cid} の設定の形が不正です")
                 continue
             errors.extend(chart_display_errors(cid, chart, None))
+            errors.extend(x_errors(cid, chart))
             errors.extend(reference_errors(cid, chart, charts))
         if not errors:
             _check_marks(marks, charts, errors)
@@ -546,9 +549,9 @@ def _chart_errors(
         chart = affected[cid]
         if chart.get("type") in GANTT_TYPES:
             continue
-        x = chart.get("x")
-        if isinstance(x, str) and x not in datasets[chart["data"]].types:
-            errors.append(
-                f"グラフ {cid} のマーキングが参照する列 {x} が結果にありません"
-            )
+        for x in x_columns(chart):
+            if x not in datasets[chart["data"]].types:
+                errors.append(
+                    f"グラフ {cid} のマーキングが参照する列 {x} が結果にありません"
+                )
     return errors

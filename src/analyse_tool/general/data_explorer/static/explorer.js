@@ -21,6 +21,8 @@ let resizeObserver = null;
 let popupState = null;
 // ダブルクリックの判定のために保留しているクリック: id → {key, at, timer, run}
 const clickGates = new Map();
+// 横軸が複数列の棒・パレートの段の目盛り: id → 描き直しに使う値（描画していないグラフは持たない）
+const tierViews = new Map();
 const CLICK_GATE_MS = 300;
 
 const TYPE_LABELS = { bar: "棒", line: "折れ線", pareto: "パレート図", flow: "前後工程", table: "テーブル", gantt: "ガント", gantt_sel: "直近作業ガント" };
@@ -55,9 +57,7 @@ function el(tag, attrs = {}, text) {
   if (text !== undefined) e.textContent = text;
   return e;
 }
-function valueKey(v) {
-  return v === null || v === undefined ? "\u0000null" : `${typeof v}:${String(v)}`;
-}
+const valueKey = core.valueKey;
 function labelOf(v) {
   return v === null || v === undefined ? "(NULL)" : String(v);
 }
@@ -239,6 +239,18 @@ function numberInput(label, value, onChange) {
   return wrap;
 }
 
+/** 棒・パレートの「横軸」「横軸2」「横軸3」。ほかの欄で選んだ列は選択肢に出さない。 */
+function renderAxisSettings(box, id, c, cols) {
+  const axes = core.xColumns(c);
+  ["横軸", "横軸2", "横軸3"].forEach((label, index) => {
+    const others = axes.filter((_, j) => j !== index);
+    const options = cols.filter((n) => !others.includes(n)).map((n) => [n, n]);
+    if (index > 0) options.unshift(["", "なし"]);
+    box.appendChild(select(label, options, axes[index] || "",
+      (v) => apply({ type: "setX", chart: id, index, value: v }), index > axes.length));
+  });
+}
+
 function renderSettings(id) {
   const box = document.getElementById(`settings-${id}`);
   if (!box) return;
@@ -255,6 +267,7 @@ function renderSettings(id) {
   );
   if (c.type !== "table") {
     if (core.isGantt(c.type)) renderGanttSettings(box, id, c);
+    else if (core.MULTI_X_TYPES.has(c.type)) renderAxisSettings(box, id, c, cols);
     else box.appendChild(select("横軸", cols.map((n) => [n, n]), c.x, (v) => apply({ type: "setX", chart: id, value: v })));
     const colorCols = cols.filter((n) => core.colorUsable(meta, c.data, n));
     box.appendChild(
@@ -451,7 +464,7 @@ function baseLayout(id, c) {
     font: { color: cssVar("--text-primary"), size: 12 },
     legend: chartLegend(c, document.getElementById(`body-${id}`).clientWidth),
     xaxis: {
-      title: { text: core.escapeLabel(c.x), standoff: 8 },
+      title: { text: core.escapeLabel(core.xColumns(c).join(" / ")), standoff: 8 },
       gridcolor: grid, linecolor: grid, zerolinecolor: grid, automargin: true,
       tickangle: c.type === "flow" ? -35 : (c.x_tick_angle ?? 0),
     },
@@ -491,6 +504,7 @@ function resetPlot(body) {
   }
   body.classList.remove("js-plotly-plot");
   body.dataset.bound = "";
+  tierViews.delete(body.id);
 }
 
 function showText(body, cls, text) {
@@ -583,11 +597,16 @@ function draw(id, resp, requestId = null) {
   const fig = FIGURE_PARTS[kind](id, c, resp);
   if (fig.values !== undefined) chartViews.set(id, { kind, values: fig.values });
   const version = seq[id];
-  window.Plotly.react(body, fig.data, fig.layout, PLOT_CONFIG).then(() => {
+  tierViews.delete(body.id);
+  window.Plotly.react(body, fig.data, fig.layout, PLOT_CONFIG).then(async () => {
     if (version !== seq[id]) return;
     if (fig.flowView) flowViews.set(id, fig.flowView);
     bindPanelEvents(id, body);
-    drawn(id);
+    if (fig.tiers) {
+      tierViews.set(body.id, { ...fig.tiers, id, version });
+      await layoutTiers(body);
+    }
+    if (version === seq[id]) drawn(id);
   });
 }
 
@@ -1174,6 +1193,45 @@ async function renderGantt(history, chart, resp, requestId, current, viewport) {
   drawn(id);
 }
 
+/**
+ * 横軸の段の目盛りを、今の軸の幅と表示範囲で作り直す。幅が描いてみないと決まらないので relayout する。
+ * これで幅が変わったらもう1回だけ計算する。
+ */
+async function layoutTiers(body) {
+  const view = tierViews.get(body.id);
+  if (!view) return;
+  const measure = document.createElement("canvas").getContext("2d");
+  let used = null;
+  for (let pass = 0; pass < 2; pass++) {
+    if (view !== tierViews.get(body.id) || view.version !== seq[view.id] || !body._fullLayout) return;
+    const full = body._fullLayout;
+    const length = full.xaxis._length;
+    if (length === used) break;
+    used = length;
+    measure.font = `12px ${full.font.family}`;
+    const xs = view.cats.map((_, i) => i);
+    const tiers = core.xTierLayout(view.cats, {
+      grouped: view.grouped, length, range: [...full.xaxis.range], angle: view.angle,
+      measure: (text) => measure.measureText(text).width,
+    });
+    await window.Plotly.relayout(body, {
+      "xaxis.tickvals": xs,
+      "xaxis.ticktext": xs.map((i) => core.escapeLabel(tiers.ticks.get(i) ?? "")),
+      "xaxis.title.standoff": tiers.standoff,
+      annotations: [...view.annotations, ...tiers.tiers.map((t) => ({
+        name: `x-tier-${t.level}`, text: core.escapeLabel(t.text), xref: "paper", x: t.x / length,
+        xanchor: "center", yref: "paper", y: 0, yanchor: "top", yshift: -t.y, showarrow: false,
+        borderpad: 0, font: { size: 12 },
+      }))],
+      shapes: [...view.shapes, ...tiers.lines.map((l) => ({
+        name: "x-tier-line", type: "line", xref: "paper", x0: l.x / length, x1: l.x / length,
+        yref: "paper", yanchor: 0, ysizemode: "pixel", y0: -l.top, y1: -l.bottom,
+        line: { color: cssVar("--text-secondary"), width: 1 },
+      }))],
+    });
+  }
+}
+
 function seriesColorFn(c, resp) {
   const single = resp.series.length === 1 && resp.series[0].value === null;
   if (!c.color || single) {
@@ -1280,6 +1338,9 @@ function categoryFigure(id, c, resp, mark) {
   layout.barmode = c.bar_mode || "group";
   layout.bargap = 0.2;
   tickAxis(layout, xs, cats.map((cat) => cat.label));
+  const multi = cats[0]?.labels !== undefined;
+  // 横軸が複数列のときの目盛りは、描いた後の実際の幅で作る（layoutTiers）
+  if (multi) layout.xaxis.ticktext = xs.map(() => "");
   const diffPareto = c.type === "pareto" && c.diff && c.bar_mode !== "stack" && resp.diff_order?.length === 2;
   const data = diffPareto ? differenceParetoTraces(resp, mark) : categoryTraces(c, resp, cats, xs, { mark });
   if (diffPareto) {
@@ -1323,7 +1384,12 @@ function categoryFigure(id, c, resp, mark) {
       { text: `他 ${resp.others}件`, xref: "paper", yref: "paper", x: 1, y: 1.12, xanchor: "right", showarrow: false },
     ];
   }
-  return { data, layout, values };
+  const tiers = multi ? {
+    cats: cats.map((cat) => ({ labels: cat.labels, keys: cat.value.map(core.valueKey) })),
+    grouped: c.type === "bar", angle: c.x_tick_angle ?? 0,
+    shapes: layout.shapes || [], annotations: layout.annotations || [],
+  } : undefined;
+  return { data, layout, values, tiers };
 }
 
 function flowLabel(cat) {
@@ -1576,6 +1642,12 @@ function bindPanelEvents(id, body) {
     const part = type === "flow" ? parts.flow : type === "line" ? parts.line : ["bar", "pareto"].includes(type) ? parts.category : null;
     return part?.[eventName] ?? null;
   };
+  // 横軸を拡大・元に戻したら段を作り直す（イベント処理の後に回す。later と同じ理由）
+  body.on("plotly_relayout", (ev) => {
+    if (tierViews.has(body.id) && Object.keys(ev || {}).some((k) => /^xaxis\.(range|autorange)/.test(k))) {
+      setTimeout(() => layoutTiers(body), 0);
+    }
+  });
   for (const eventName of ["plotly_click", "plotly_doubleclick", "plotly_deselect", "plotly_selected"]) {
     body.on(eventName, (ev) => partOf(eventName)?.(ev));
   }
@@ -1790,7 +1862,10 @@ function openPopup(origin, range = null) {
   document.body.appendChild(overlay);
   popupState = p;
   if (ganttOrigin) setHeading(p, { pending: state.marks[origin]?.selection?.origins?.length ?? 0 });
-  else setHeading(p, { columns: [originChart.x], values: (state.marks[origin]?.values ?? []).map(v => [v]) });
+  else {
+    const values = (state.marks[origin]?.values ?? []).map(v => (Array.isArray(v) ? v : [v]));
+    setHeading(p, { columns: core.xColumns(originChart), values });
+  }
   updatePeriodBar(p);
   closeButton.focus({ preventScroll: true });
   for (const id of ids) resizeObserver?.observe(document.getElementById(`body-${id}`));
@@ -2190,8 +2265,10 @@ async function init() {
       if (!chart) continue;
       const legend = chartLegend(chart, contentRect.width);
       const widthChanged = core.isGantt(chart.type) && plot.clientWidth !== plot._fullLayout?.width;
-      if (widthChanged || legend.orientation !== plot.layout.legend.orientation) {
-        window.Plotly.relayout(plot, { legend, autosize: true });
+      const tiersStale = tierViews.has(target.id) && plot.clientWidth !== plot._fullLayout?.width;
+      if (widthChanged || tiersStale || legend.orientation !== plot.layout.legend.orientation) {
+        const resized = window.Plotly.relayout(plot, { legend, autosize: true });
+        if (tierViews.has(target.id)) resized.then(() => setTimeout(() => layoutTiers(plot), 0));
       }
     }
   });
