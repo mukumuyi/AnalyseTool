@@ -105,11 +105,11 @@ flowchart LR
 | 通常ガント | 作業行、表示期間 | 値で対象行を絞り、日時範囲と重なる区間を取得 | #80 済 |
 | 直近作業ガント | 作業行、表示期間 | 同じデータの起点と表示期間から直近作業の装置を求め、その装置の該当区間を取得 | #80 済 |
 | 明細表 | 受信のみ | 値・日付・同じデータの行選択（前後工程の選択記述）で抽出 | #82 済 |
-| 前後工程 | 棒の位置・工程・系列を特定する選択記述 | 直接参照の同じ横軸の値を基準工程にし、他の条件で抽出。従来方式と作業順方式を持つ | #82 済 |
+| 前後工程 | 棒の位置・工程・系列を特定する選択記述 | 直接参照のうち、横軸の列に自分の横軸の列を含むグラフの値を基準工程にし、他の条件で抽出。従来方式と作業順方式を持つ | #82 済 |
 
 発信元の `marks` と受信先の `ref` を対応付ける。型ごとの条件の組を定義し、候補表示と実行時の検査に使う。値と日付の条件は参照をたどり AND で適用する。行選択は同じデータだけで解決する。履歴は直接参照するガントの起点と実際の表示期間を使い、発信元を抽出した装置やロットの条件は履歴の区間に再適用しない。作業を保存する場合は行番号とサーバーの照合値を持ち、再起動後に同じ作業と確認できた起点を復元する。表示期間は日付範囲の絞り込みとは別の条件として扱い、ズーム通知は同値を除外してまとめる。
 
-**種別定義**（`config.py` の `CHART_TYPE_SPECS`）が、種類ごとの発信（`emits`）・受信（`receives`）・取得方法（`fetch`）・応答の種類（`response_kind`）・折れ線の日時軸での範囲発信（`range_on_datetime_x`）・JSON 専用の `x_tick_angle`（`tick_angle`）を1か所に持つ。条件の組 `CHART_REFERENCES` と `GET /api/meta` の `chart_references` はこの表から導き、`analyze.py` は `emits_marks`・`mark_kind_for`・`fetch`（`_Query` のメソッド名）を引く。新しい種類から棒などを参照できるようにするには、その種類を `CHART_TYPE_SPECS` に登録して `receives` に値・日付の条件（`mark`）を足し、取得方法の中で `active_conditions` の結果を自分の SQL に適用する。条件の組は自動で導かれるので、別に書き足さない。ブラウザーの `explorer_core.js` には、`meta` を持たない単体テストのための代替表（`FALLBACK_CHART_REFERENCES`）と `x_tick_angle` の対象（`TICK_ANGLE_TYPES`）、折れ線の範囲判定（`markKind`）が残り、食い違いは構造テストで検出する。
+**種別定義**（`config.py` の `CHART_TYPE_SPECS`）が、種類ごとの発信（`emits`）・受信（`receives`）・取得方法（`fetch`）・応答の種類（`response_kind`）・折れ線の日時軸での範囲発信（`range_on_datetime_x`）・JSON 専用の `x_tick_angle`（`tick_angle`）・横軸に列の配列を書けるか（`multi_x`）・ロット照合のポップアップで使わない条件の種類（`popup_lot_drops`。横軸が複数列のマークの組 `mark_tuples` を含む）を1か所に持つ。条件の組 `CHART_REFERENCES` と `GET /api/meta` の `chart_references` はこの表から導き、`analyze.py` は `emits_marks`・`mark_kind_for`・`fetch`（`_Query` のメソッド名）を引く。新しい種類から棒などを参照できるようにするには、その種類を `CHART_TYPE_SPECS` に登録して `receives` に値・日付の条件（`mark`）を足し、取得方法の中で `active_conditions` の結果を自分の SQL に適用する。条件の組は自動で導かれるので、別に書き足さない。ブラウザーの `explorer_core.js` には、`meta` を持たない単体テストのための代替表（`FALLBACK_CHART_REFERENCES`）と `x_tick_angle` の対象（`TICK_ANGLE_TYPES`）、折れ線の範囲判定（`markKind`）・横軸に複数列を指定できる種類（`MULTI_X_TYPES`）が残り、食い違いは構造テストで検出する。
 
 **折れ線の日付範囲**は、ブラウザーの折れ線部品が範囲選択を日単位（`roundRangeToDays`、開始≤終了）に丸め、`marks` に `{start, end}` で置く。サーバーは両端を含む日単位（`>= start AND < end + 1日`）の条件として受信先に適用する。折れ線自身は自分の範囲マークでは絞らない。
 

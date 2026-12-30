@@ -59,6 +59,7 @@ class ChartTypeSpec:
     # 発信する選択記述を、同じデータの行 ID の副問い合わせ (sql, params) に変える `_Query` のメソッド名
     popup_lot_drops: tuple[str, ...] = ()
     # ロット列で照合して開いたポップアップで、起点から暗黙に届いても使わない条件の種類（#121・#131）
+    multi_x: bool = False  # 横軸 x に列のリストを書ける（#114）
 
 
 _MARK = Receive("mark", False)
@@ -69,6 +70,7 @@ CHART_TYPE_SPECS: dict[str, ChartTypeSpec] = {
         fetch="run_category",
         response_kind="category",
         tick_angle=True,
+        multi_x=True,
     ),
     "line": ChartTypeSpec(
         "mark",
@@ -84,6 +86,7 @@ CHART_TYPE_SPECS: dict[str, ChartTypeSpec] = {
         fetch="run_category",
         response_kind="category",
         tick_angle=True,
+        multi_x=True,
     ),
     "flow": ChartTypeSpec(
         "flow",
@@ -101,9 +104,11 @@ CHART_TYPE_SPECS: dict[str, ChartTypeSpec] = {
         response_kind="table",
         own_columns="columns",
         empty="empty_table",
-        popup_lot_drops=("values", "range"),
+        popup_lot_drops=("values", "range", "mark_tuples"),
     ),
-    "gantt": ChartTypeSpec("selection", (_MARK,), popup_lot_drops=("values",)),
+    "gantt": ChartTypeSpec(
+        "selection", (_MARK,), popup_lot_drops=("values", "mark_tuples")
+    ),
     "gantt_sel": ChartTypeSpec("selection", (Receive("selection", True),)),
 }
 CHART_TYPES = tuple(CHART_TYPE_SPECS)
@@ -146,6 +151,77 @@ def mark_kind_for(chart: dict[str, Any], types: dict[str, str]) -> str:
         if t is not None and col.is_datetime(t):
             return "range"
     return "values"
+
+
+MAX_X_COLUMNS = 3
+
+
+def x_columns(chart: dict[str, Any]) -> list[str]:
+    """横軸の列（文字列なら1個）。文字列でもそのリストでもなければ空。個数・重複は調べない。"""
+    x = chart.get("x")
+    if isinstance(x, str):
+        return [x]
+    if isinstance(x, list) and all(isinstance(v, str) for v in x):
+        return list(x)
+    return []
+
+
+def x_errors(cid: str, chart: dict[str, Any]) -> list[str]:
+    """列のリストで書いた `x` の誤り。`x` がリストでなければ空。"""
+    x = chart.get("x")
+    if not isinstance(x, list):
+        return []
+    spec = chart_spec(chart.get("type"))
+    if not spec or not spec.multi_x:
+        return [_bad(cid, "x", x, "列のリストは bar・pareto で指定可能")]
+    if not (
+        1 <= len(x) <= MAX_X_COLUMNS
+        and all(isinstance(v, str) and v for v in x)
+        and len(set(x)) == len(x)
+    ):
+        why = f"重複の無い1〜{MAX_X_COLUMNS}個の列名のリスト"
+        return [_bad(cid, "x", x, why)]
+    return []
+
+
+def _normalize_x(chart: dict[str, Any]) -> None:
+    """棒・パレートの1個の列のリストは文字列にする。"""
+    spec = chart_spec(chart.get("type"))
+    x = chart.get("x")
+    if (
+        spec
+        and spec.multi_x
+        and isinstance(x, list)
+        and len(x) == 1
+        and x_columns(chart)
+    ):
+        chart["x"] = x[0] or x
+
+
+def _mark_pair_errors(cid: str, columns: list[str], values: list[Any]) -> list[str]:
+    """2列以上の横軸のマーク（値の組のリスト）の形の誤り。"""
+    if not values:
+        return [_empty_values_message(cid)]
+    n = len(columns)
+    return [
+        f"グラフ {cid}: 項目 marks の値 {v!r} が不正です"
+        f"（{'・'.join(columns)} の順の{n}個の値の組）"
+        for v in values
+        if not is_mark_pair(v, n)
+    ]
+
+
+def _empty_values_message(cid: str) -> str:
+    return f"グラフ {cid}: 項目 marks の values は1つ以上の値のリストにしてください"
+
+
+def is_mark_pair(value: Any, length: int) -> bool:
+    """列数ぶんの、文字列・数値・真偽値・null のリストか。"""
+    return (
+        isinstance(value, list)
+        and len(value) == length
+        and all(v is None or isinstance(v, (str, int, float)) for v in value)
+    )
 
 
 GANTT_COLUMNS = ("start", "end", "equipment", "lot", "operation")
@@ -214,6 +290,8 @@ class ExplorerConfig:
     sql_texts: dict[str, str] = field(default_factory=dict)
     sql_digests: dict[str, str] = field(default_factory=dict)
     sql_refs: dict[str, list[str]] = field(default_factory=dict)
+    # 列のリストの `x` と組の `marks` の誤り。データを読んだ後の検査とまとめて出す（#114 の E6）
+    deferred_errors: list[str] = field(default_factory=list)
 
     @property
     def base_dir(self) -> Path:
@@ -327,11 +405,12 @@ def load_config(path: str | Path) -> ExplorerConfig:
                 errors.append(_dup_message(where, key))
     _collect_duplicates(raw, "", errors)
 
-    _check_structure(raw, errors)
-    cfg = ExplorerConfig(path=p, raw=raw)
+    deferred: list[str] = []
+    _check_structure(raw, errors, deferred)
+    cfg = ExplorerConfig(path=p, raw=raw, deferred_errors=deferred)
     _load_sql(cfg, errors)
     if errors:
-        raise ConfigError(errors)
+        raise ConfigError(errors + deferred)
     for chart in raw["charts"].values():
         _normalize_stacked_chart(chart)
     return cfg
@@ -408,7 +487,9 @@ def _is_union(ds: Any) -> bool:
     return isinstance(ds, dict) and isinstance(ds.get("union"), dict)
 
 
-def _check_structure(raw: dict[str, Any], errors: list[str]) -> None:
+def _check_structure(
+    raw: dict[str, Any], errors: list[str], deferred: list[str]
+) -> None:
     if "performance_timing" in raw and not isinstance(raw["performance_timing"], bool):
         errors.append("performance_timing は JSON の真偽値で指定してください")
     if "log_dir" in raw:
@@ -429,11 +510,11 @@ def _check_structure(raw: dict[str, Any], errors: list[str]) -> None:
         layout = []
 
     _check_datasets(datasets, errors)
-    _check_charts(charts, datasets, errors)
+    _check_charts(charts, datasets, errors, deferred)
     _check_cycles(charts, errors)
     popup_ids = _check_popups(raw, charts, layout, errors)
     _check_layout(layout, charts, errors, popup_ids)
-    _check_marks(raw.get("marks"), charts, errors)
+    _check_marks(raw.get("marks"), charts, errors, deferred)
     so = raw.get("series_order")
     if so is not None and not (
         isinstance(so, dict) and all(isinstance(v, list) for v in so.values())
@@ -751,7 +832,10 @@ def _normalize_stacked_chart(chart: dict[str, Any]) -> None:
 
 
 def _check_charts(
-    charts: dict[str, Any], datasets: dict[str, Any], errors: list[str]
+    charts: dict[str, Any],
+    datasets: dict[str, Any],
+    errors: list[str],
+    deferred: list[str],
 ) -> None:
     for cid, c in charts.items():
         if cid.startswith("__"):
@@ -761,6 +845,7 @@ def _check_charts(
             continue
         ctype = c.get("type")
         errors.extend(chart_display_errors(cid, c))
+        deferred.extend(x_errors(cid, c))
         if ctype not in CHART_TYPES:
             errors.append(
                 _bad(
@@ -780,7 +865,7 @@ def _check_charts(
         if (
             ctype not in ("table", *GANTT_TYPES)
             and ctype in CHART_TYPES
-            and not isinstance(c.get("x"), str)
+            and not isinstance(c.get("x"), (str, list))
         ):
             errors.append(
                 _bad(cid, "x", c.get("x"), "列名の文字列。table・gantt 以外では必須")
@@ -1150,7 +1235,14 @@ def flow_reference_errors(
     return errors
 
 
-def _check_marks(marks: Any, charts: dict[str, Any], errors: list[str]) -> None:
+def _check_marks(
+    marks: Any,
+    charts: dict[str, Any],
+    errors: list[str],
+    deferred: list[str] | None = None,
+) -> None:
+    """`deferred` を渡すと、列のリストの横軸に関する誤りはそちらに入れる。"""
+    later = errors if deferred is None else deferred
     if marks is None:
         return
     if not isinstance(marks, dict):
@@ -1179,10 +1271,15 @@ def _check_marks(marks: Any, charts: dict[str, Any], errors: list[str]) -> None:
             )
             continue
         if "values" in m:
-            if not isinstance(m["values"], list) or not m["values"]:
-                errors.append(
-                    f"グラフ {cid}: 項目 marks の values は1つ以上の値のリストにしてください"
-                )
+            columns = x_columns(c)
+            if not isinstance(m["values"], list):
+                errors.append(_empty_values_message(cid))
+            elif len(columns) >= 2:
+                if not x_errors(cid, c):
+                    later.extend(_mark_pair_errors(cid, columns, m["values"]))
+            elif not m["values"]:
+                target = later if isinstance(c.get("x"), list) else errors
+                target.append(_empty_values_message(cid))
         elif "start" in m or "end" in m:
             if not (isinstance(m.get("start"), str) and isinstance(m.get("end"), str)):
                 errors.append(
@@ -1203,6 +1300,7 @@ def with_defaults(chart: dict[str, Any], all_columns: list[str]) -> dict[str, An
     """グラフの設定に、省略された項目の既定値を補う（引数は書き換えない）。"""
     c = copy.deepcopy(chart)
     ctype = c.get("type")
+    _normalize_x(c)
     c.setdefault("ref", [])
     if ctype != "table":
         c.setdefault("color", None)
@@ -1246,6 +1344,22 @@ def mark_kind(chart: dict[str, Any], schema: dict[str, list[tuple[str, str]]]) -
     return mark_kind_for(chart, dict(schema.get(chart.get("data", ""), [])))
 
 
+def _mark_value_errors(
+    con: duckdb.DuckDBPyConnection, cid: str, column: str, type_name: str, value: Any
+) -> list[str]:
+    """マークの値が列の型に合わないときの誤り（欠損は合う）。"""
+    if value is None:
+        return []
+    text = col.value_text(value)
+    nt = col.normalized_type(type_name)
+    row = con.execute(f"SELECT TRY_CAST(? AS {nt})", [text]).fetchone()
+    if row is not None and col.cast_is_exact(text, row[0], type_name):
+        return []
+    return [
+        f"グラフ {cid}: 項目 marks の値 {value!r} は列 {column}（{type_name}）に合いません"
+    ]
+
+
 def check_charts(
     cfg: ExplorerConfig,
     schema: dict[str, list[tuple[str, str]]],
@@ -1278,11 +1392,13 @@ def check_charts(
                 return None
             return t
 
+        errors.extend(x_errors(cid, c))
         if c["type"] in GANTT_TYPES:
             errors.extend(gantt_errors(cid, c, types))
             continue
-        if c["type"] != "table":
-            need(c["x"], "x")
+        if c["type"] != "table" and not x_errors(cid, c):
+            for name in x_columns(c):
+                need(name, "x")
         if c.get("color"):
             need(c["color"], "color")
         if c["type"] == "table":
@@ -1306,9 +1422,21 @@ def check_charts(
     for cid, m in cfg.marks.items():
         c = cfg.charts[cid]
         types = dict(schema.get(c["data"], []))
-        if c["type"] in GANTT_TYPES:
+        if c["type"] in GANTT_TYPES or x_errors(cid, c):
             continue
-        t = types.get(c.get("x", ""))
+        columns = x_columns(c)
+        if len(columns) >= 2 and "values" in m:
+            errors.extend(_mark_pair_errors(cid, columns, m["values"]))
+            for row_values in m["values"]:
+                if not is_mark_pair(row_values, len(columns)):
+                    continue
+                for name, v in zip(columns, row_values, strict=True):
+                    t = types.get(name)
+                    if t is not None and col.is_allowed(t):
+                        errors.extend(_mark_value_errors(con, cid, name, t, v))
+            continue
+        x = columns[0] if columns else ""
+        t = types.get(x)
         if t is None or not col.is_allowed(t):
             continue  # 列の誤りは上で記録済み
         kind = mark_kind(c, schema)
@@ -1337,16 +1465,8 @@ def check_charts(
                     f"グラフ {cid}: 項目 marks は値のリスト（values）で書いてください"
                 )
                 continue
-            nt = col.normalized_type(t)
             for v in m["values"]:
-                if v is None:
-                    continue
-                text = col.value_text(v)
-                row = con.execute(f"SELECT TRY_CAST(? AS {nt})", [text]).fetchone()
-                if row is None or not col.cast_is_exact(text, row[0], t):
-                    errors.append(
-                        f"グラフ {cid}: 項目 marks の値 {v!r} は列 {c['x']}（{t}）に合いません"
-                    )
+                errors.extend(_mark_value_errors(con, cid, x, t, v))
     errors.extend(
         popup_match_errors(
             cfg.raw.get("popups"),
@@ -1412,6 +1532,8 @@ def merge_state(
             else None
         )
         errors.extend(chart_display_errors(cid, target, available))
+        errors.extend(x_errors(cid, target))
+        _normalize_x(target)
         errors.extend(reference_errors(cid, target, out["charts"]))
         if target.get("type") in GANTT_TYPES:
             types = (

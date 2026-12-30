@@ -14,6 +14,21 @@ const DATETIME_TYPES = new Set(["DATE", "TIMESTAMP"]);
 // meta に種類定義を出さない制約のため JS にも持ち、食い違いは構造テストで検出する。
 export const TICK_ANGLE_TYPES = new Set(["bar", "line", "pareto"]);
 
+/** 横軸 x に列を複数（3列まで）指定できる種類（サーバーの `multi_x`）。 */
+export const MULTI_X_TYPES = new Set(["bar", "pareto"]);
+export const MAX_X_COLUMNS = 3;
+
+/** 横軸の列の配列（外側から）。 */
+export function xColumns(chart) {
+  if (Array.isArray(chart?.x)) return [...chart.x];
+  return typeof chart?.x === "string" ? [chart.x] : [];
+}
+
+/** 列の配列を設定の形にする（1列は文字列）。 */
+const xValue = columns => (columns.length === 1 ? columns[0] : columns);
+
+const isRemovedNote = note => note.startsWith("横軸 ") && note.includes("外しました");
+
 export function isGantt(type) {
   return type === "gantt" || type === "gantt_sel";
 }
@@ -227,7 +242,9 @@ export function effectiveSort(meta, chart) {
   return sort;
 }
 
-function valueKey(v) {
+/** 同じ値・同じ組かを調べるキー。組（配列）は値ごとのキーの配列にする。 */
+export function valueKey(v) {
+  if (Array.isArray(v)) return JSON.stringify(v.map(valueKey));
   return v === null || v === undefined ? "\u0000null" : `${typeof v}:${String(v)}`;
 }
 
@@ -356,10 +373,17 @@ export function applyOp(state, meta, op) {
       const notes = [];
       c.data = data;
       if (c.type !== "table") {
-        if (!isGantt(c.type) && !names.includes(c.x) && names.length) {
-          const old = c.x;
-          c.x = names[0];
-          notes.push(`横軸 ${old} はデータ ${data} に無いため ${c.x} に変えました`);
+        if (!isGantt(c.type) && names.length) {
+          const old = xColumns(c);
+          const kept = old.filter((n) => names.includes(n));
+          const gone = old.filter((n) => !names.includes(n));
+          if (!kept.length) {
+            c.x = names[0];
+            notes.push(`横軸 ${old.length ? old.join("・") : c.x} はデータ ${data} に無いため ${c.x} に変えました`);
+          } else if (gone.length) {
+            c.x = xValue(kept);
+            notes.push(`横軸 ${gone.join("・")} はデータ ${data} に無いため外しました`);
+          }
         }
         if (c.color && !names.includes(c.color)) {
           notes.push(`色分け ${c.color} はデータ ${data} に無いため「なし」にしました`);
@@ -393,10 +417,25 @@ export function applyOp(state, meta, op) {
       unmark(s, id);
       break;
     }
-    case "setX":
-      c.x = op.value;
+    case "setX": {
+      const index = op.index ?? 0;
+      const columns = xColumns(c);
+      const remove = op.value === "" || op.value === undefined || op.value === null;
+      const multi = MULTI_X_TYPES.has(c.type);
+      if ((index > 0 && !multi) || index > columns.length || index >= MAX_X_COLUMNS ||
+          (remove && (index === 0 || index === columns.length))) {
+        return { state, rejected: "この横軸は変えられません" };
+      }
+      if (multi && !remove && columns.some((n, i) => i !== index && n === op.value)) {
+        return { state, rejected: `列 ${op.value} はほかの横軸で選んでいます` };
+      }
+      if (remove) columns.splice(index, 1);
+      else columns[index] = op.value;
+      c.x = xValue(columns);
+      if (s.clientNotes[id]) s.clientNotes[id] = s.clientNotes[id].filter(n => !isRemovedNote(n));
       unmark(s, id);
       break;
+    }
     case "setColor":
       c.color = op.value === "" || op.value === undefined ? null : op.value;
       delete c.diff_order;
@@ -524,6 +563,14 @@ export function applyOp(state, meta, op) {
       if (!["bar", "pareto"].includes(type)) delete c.bar_mode;
       if (!TICK_ANGLE_TYPES.has(type)) delete c.x_tick_angle;
       const names = allowedColumns(meta, c.data).map(([n]) => n);
+      if (!MULTI_X_TYPES.has(type) && Array.isArray(c.x)) {
+        const [first, ...rest] = c.x;
+        c.x = first;
+        if (rest.length) {
+          s.clientNotes[id] = [...(s.clientNotes[id] || []),
+            `横軸 ${rest.join("・")} を外しました（棒・パレート図以外は1列）`];
+        }
+      }
       if (type === "bar") {
         c.sort = c.diff && diffSelectable(meta, c) ? "absdiff" : "value";
         c.top_n = c.top_n ?? 30;
@@ -613,12 +660,92 @@ export function applyOp(state, meta, op) {
 export function markingLabel(mark) {
   if (!mark) return "";
   if (mark.values) {
-    return "マーキング中: " + mark.values.map((v) => (v === null ? "(NULL)" : String(v))).join(", ");
+    const text = (v) => (v === null ? "(NULL)" : String(v));
+    return "マーキング中: " + mark.values.map((v) => (Array.isArray(v) ? v.map(text).join(" / ") : text(v))).join(", ");
   }
   if (mark.start) return `マーキング中: ${mark.start}〜${mark.end}`;
   return "";
 }
 
+const sameKeys = (a, b, n) => { for (let k = 0; k < n; k++) if (a[k] !== b[k]) return false; return true; };
+const outer = (text, width, measure) => shorten(text, width - 6, measure) || (measure("…") <= width - 1 ? "…" : "");
+function shorten(text, width, measure) {
+  if (measure(text) <= width) return text;
+  const chars = [...text];
+  for (let n = chars.length - 1; n >= 0; n--) {
+    const s = chars.slice(0, n).join("") + "…";
+    if (measure(s) <= width) return s;
+  }
+  return "";
+}
+const kept = (s, text) => (s === text ? Infinity : [...s].length - 1);
+/**
+ * 横軸が複数列のときの段の目盛り（design.md「段の目盛り」）。DOM に触れない。
+ * cats: 組ごとの {labels: 表示文字の配列, keys: 値の要素ごとの valueKey}。grouped: 棒なら true。
+ * length: 横軸の幅 px、range: 表示中の範囲、measure(text): 文字の幅 px。
+ * 戻り値の ticks は最も内側の目盛り（位置 → 文字）、tiers は外側の段、lines はまとまりの境
+ * （y・top・bottom は軸から下向きの px）。
+ */
+export function xTierLayout(cats, { grouped, length, range, angle, measure }) {
+  const GAP = 6, TIER = 18, MAX = 96;
+  const labels = cats.map(c => c.labels), keys = cats.map(c => c.keys); // 境は値のキーで決め、文字は表示だけに使う
+  const levels = labels[0].length, inner = levels - 1;
+  const step = length / (range[1] - range[0]);
+  const px = i => (i - range[0]) * step;
+  const first = Math.max(0, Math.ceil(range[0])), last = Math.min(labels.length - 1, Math.floor(range[1]));
+  const visible = []; for (let i = first; i <= last; i++) visible.push(i);
+  if (!visible.length) return { ticks: new Map(), tiers: [], lines: [], standoff: 8 + inner * TIER + 16 };
+  const runs = n => { const out = [];
+    for (const i of visible) { const r = out.at(-1);
+      if (r && sameKeys(keys[r.a], keys[i], n)) r.b = i; else out.push({ a: i, b: i }); }
+    return out.map(r => ({ ...r, left: Math.max(0, px(r.a - .5)), right: Math.min(length, px(r.b + .5)) })); };
+  const thin = (level, bounds) => {
+    const text = i => labels[i][level], out = new Map();
+    const short = visible.map(i => shorten(text(i), step - GAP, measure));
+    if (visible.every((i, k) => kept(short[k], text(i)) >= 4)) { visible.forEach((i, k) => out.set(i, short[k])); return out; }
+    for (const r of bounds) {
+      let edge = r.left + 2, any = false;
+      for (let i = r.a; i <= r.b; i++) {
+        const s = shorten(text(i), MAX, measure), w = measure(s);
+        if (px(i) - w / 2 >= edge && px(i) + w / 2 <= r.right - 2) { out.set(i, s); edge = px(i) + w / 2 + GAP; any = true; }
+      }
+      if (any) continue;
+      const i = Math.floor((r.a + r.b) / 2);
+      const s = shorten(text(i), 2 * Math.min(px(i) - r.left, r.right - px(i)) - GAP, measure);
+      if (kept(s, text(i)) >= 1) out.set(i, s);
+    }
+    return out;
+  };
+  const whole = [{ a: first, b: last, left: 0, right: length }];
+  let ticks, innerHeight = 16;
+  if (angle === 0) ticks = thin(inner, grouped ? runs(inner) : whole);
+  else {
+    const rad = Math.abs(angle) * Math.PI / 180, sin = Math.sin(rad), cos = Math.cos(rad);
+    const texts = visible.map(i => shorten(labels[i][inner], MAX, measure));
+    const w = Math.max(...texts.map(measure));
+    const every = Math.max(1, Math.ceil(Math.min(14 / (step * sin), cos > .01 ? (w + GAP) / (step * cos) : Infinity)));
+    ticks = new Map(visible.map((i, k) => [i, texts[k]]).filter((_, k) => k % every === 0));
+    innerHeight = Math.ceil(w * sin + 14 * cos);
+  }
+  const tiers = [], lines = [];
+  for (let level = inner - 1; level >= 0; level--) {
+    const y = innerHeight + 6 + (inner - 1 - level) * TIER;
+    if (grouped) for (const r of runs(level + 1)) {
+      const s = (level === 0 ? outer(labels[r.a][0], r.right - r.left, measure) : shorten(labels[r.a][level], r.right - r.left - GAP, measure));
+      if (s && (level === 0 || kept(s, labels[r.a][level]) >= 1)) tiers.push({ level, x: (r.left + r.right) / 2, y, text: s });
+    } else if (level === 0) for (const i of visible) {
+      const s = outer(labels[i][0], step, measure); if (s) tiers.push({ level, x: px(i), y, text: s });
+    } else for (const [i, s] of thin(level, whole)) tiers.push({ level, x: px(i), y, text: s });
+  }
+  if (grouped) {
+    const depth = level => innerHeight + 6 + (inner - level) * TIER;
+    const top = angle === 0 || Math.abs(angle) === 90 ? 0 : innerHeight + 4;
+    const at = new Map();
+    for (let level = inner - 1; level >= 0; level--) for (const r of runs(level + 1)) if (r.right - r.left >= 4) for (const x of [r.left, r.right]) at.set(x, depth(level));
+    for (const [x, bottom] of at) lines.push({ x, top, bottom });
+  }
+  return { ticks, tiers, lines, standoff: 8 + inner * TIER + (ticks.size ? 0 : innerHeight) };
+}
 /** Plotly のラベル・ホバーに渡す文字列のエスケープ。 */
 export function escapeLabel(text) {
   return String(text).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
